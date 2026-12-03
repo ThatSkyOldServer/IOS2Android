@@ -106,6 +106,13 @@ static void *guest_zone_aware_realloc(void *pointer,size_t size) {
     pthread_mutex_unlock(&malloc_zones_mutex);
     return result;
 }
+static void *guest_zone_aware_reallocf(void *pointer,size_t size) {
+    /* Darwin returns an independently freeable allocation for size zero.
+     * Allocating one byte also avoids a host realloc(0) freeing the old block. */
+    void *result=guest_zone_aware_realloc(pointer,size ? size : 1);
+    if (!result) { int failure=errno;guest_zone_aware_free(pointer);errno=failure; }
+    return result;
+}
 static Word resolve_malloc_zone_import(const char *name) {
     if (!strcmp(name,"_malloc_create_zone")) return (Word)guest_malloc_create_zone;
     if (!strcmp(name,"_malloc_destroy_zone")) return (Word)guest_malloc_destroy_zone;
@@ -113,5 +120,6 @@ static Word resolve_malloc_zone_import(const char *name) {
     if (!strcmp(name,"_malloc_zone_from_ptr")) return (Word)guest_malloc_zone_from_ptr;
     if (!strcmp(name,"_free")) return (Word)guest_zone_aware_free;
     if (!strcmp(name,"_realloc")) return (Word)guest_zone_aware_realloc;
+    if (!strcmp(name,"_reallocf")) return (Word)guest_zone_aware_reallocf;
     return 0;
 }

@@ -7,7 +7,7 @@ static Word process_thermal_state(void) { return __atomic_load_n(&process_therma
 static Word system_text(const char *key) {
     JNIEnv *env=attached_environment(key);
     jstring name=(*env)->NewStringUTF(env,key);
-    jstring value=(*env)->CallObjectMethod(env,activity,system_text_method,name);
+    jstring value=host_call_object(env,system_text_method,name);
     (*env)->DeleteLocalRef(env,name);
     if (!value) return 0;
     const char *text=(*env)->GetStringUTFChars(env,value,NULL);
@@ -22,12 +22,15 @@ static Word current_device(Word cls) { device.isa=cls; return (Word)&device; }
 static Word current_locale(Word cls) { locale.isa=cls; return (Word)&locale; }
 static Word device_model(void) { return system_text("model"); }
 static Word locale_identifier(void) { return system_text("locale"); }
-static Word system_version(void) { return copy_string("11.0"); }
+static Word system_version(void) { return copy_string(GUEST_IOS_VERSION); }
 static Word system_name(void) { return copy_string("iOS compatibility on Android"); }
 struct SystemVersion { long major, minor, patch; };
-static struct SystemVersion operating_system_version(void) { return (struct SystemVersion){11,0,0}; }
+static struct SystemVersion operating_system_version(void) { return (struct SystemVersion){GUEST_SYSTEM_VERSION_PARTS}; }
 static Word version_at_least(Word self,const char *selector,struct SystemVersion wanted) {
-    return wanted.major<11 || (wanted.major==11 && wanted.minor<=0 && wanted.patch<=0);
+    struct SystemVersion v=operating_system_version();
+    if(v.major!=wanted.major)return v.major>wanted.major;
+    if(v.minor!=wanted.minor)return v.minor>wanted.minor;
+    return v.patch>=wanted.patch;
 }
 
 static int system_control(const char *name,void *old,size_t *old_size,const void *new_value,size_t new_size) {
@@ -48,10 +51,11 @@ static int system_control(const char *name,void *old,size_t *old_size,const void
     else if (!strcmp(name,"hw.cputype")) { value=&cputype; size=sizeof(cputype); }
     else if (!strcmp(name,"hw.cpusubtype")) { value=&cpusubtype; size=sizeof(cpusubtype); }
     else if (!strcmp(name,"kern.ostype")) { value="Darwin"; size=strlen(value)+1; }
-    else if (!strcmp(name,"kern.osrelease")) { value="17.0.0"; size=strlen(value)+1; }
-    else if (!strcmp(name,"kern.osversion")) { value="15A372"; size=strlen(value)+1; }
-    else if (!strcmp(name,"kern.version")) { value="Darwin 17 API compatibility on Android"; size=strlen(value)+1; }
+    else if (!strcmp(name,"kern.osrelease")) { value=GUEST_DARWIN_RELEASE; size=strlen(value)+1; }
+    else if (!strcmp(name,"kern.osversion")) { value=GUEST_IOS_BUILD; size=strlen(value)+1; }
+    else if (!strcmp(name,"kern.version")) { value="Darwin compatibility for iOS " GUEST_IOS_VERSION; size=strlen(value)+1; }
     else { errno=ENOENT; return -1; }
+    if(!size || (size==1 && value && *(const char *)value==0)){errno=ENOENT;return -1;}
     size_t capacity=*old_size;
     *old_size=size;
     if (old && capacity<size) { errno=ENOMEM; return -1; }

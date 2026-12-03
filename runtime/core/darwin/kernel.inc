@@ -1,5 +1,4 @@
-/* Process information is obtained from Android. Mach task/host names below
- * identify this process; Linux does not provide Darwin exception-port IPC. */
+/* Mach task/host identifiers represent the Android process; exception-port IPC is unavailable. */
 static uint32_t self_task_port=0x1001;
 static const uint32_t self_host_port=0x1002;
 static const unsigned char guest_ndr_record[8]={0,0,0,0,1,0,0,0};
@@ -134,8 +133,8 @@ static int guest_uname(struct DarwinUtsname *output) {
     memset(output,0,sizeof(*output));
     snprintf(output->system,sizeof(output->system),"Darwin");
     snprintf(output->node,sizeof(output->node),"%s",native.nodename);
-    snprintf(output->release,sizeof(output->release),"17.0.0");
-    snprintf(output->version,sizeof(output->version),"iOS 11 API compatibility on Android (%s)",native.release);
+    snprintf(output->release,sizeof(output->release),"%s",GUEST_DARWIN_RELEASE);
+    snprintf(output->version,sizeof(output->version),"iOS %s API compatibility on Android (%s)",GUEST_IOS_VERSION,native.release);
     snprintf(output->machine,sizeof(output->machine),"arm64");
     return 0;
 }

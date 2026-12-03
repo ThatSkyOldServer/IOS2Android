@@ -2,9 +2,9 @@
  * query/interval compatibility does not manufacture accelerometer samples. */
 static unsigned motion_sensor_mask(void) {
     JNIEnv *env=attached_environment("CoreMotion sensor query");
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID query=(*env)->GetMethodID(env,type,"motionSensorMask","()I");
-    jint result=(*env)->CallIntMethod(env,activity,query);
+    jint result=host_call_int(env,query);
     (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); stop("Android sensor query failed","CMMotionManager"); }
     return (unsigned)result;
@@ -69,8 +69,8 @@ static void motion_stream_stop(Word object,const char *selector) {
     pthread_mutex_lock(&motion_stream_mutex); struct MotionStream *s=motion_stream(object);
     s->active=0; s->pending=0; ++s->generation; Word handler=s->handler; s->handler=0;
     pthread_mutex_unlock(&motion_stream_mutex);
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
-    jmethodID stop=(*env)->GetMethodID(env,cls,"stopDeviceMotion","(J)V"); (*env)->CallVoidMethod(env,activity,stop,(jlong)object); (*env)->DeleteLocalRef(env,cls);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
+    jmethodID stop=(*env)->GetMethodID(env,cls,"stopDeviceMotion","(J)V"); host_call_void(env,stop,(jlong)object); (*env)->DeleteLocalRef(env,cls);
     if (handler) _Block_release((void *)handler);
 }
 static void motion_stream_start(Word object,const char *selector,Word reference,Word queue,Word handler) {
@@ -80,9 +80,9 @@ static void motion_stream_start(Word object,const char *selector,Word reference,
     pthread_mutex_lock(&motion_stream_mutex); struct MotionStream *s=motion_stream(object);
     s->queue=queue; s->handler=(Word)_Block_copy((void *)handler); s->active=1; unsigned generation=s->generation;
     pthread_mutex_unlock(&motion_stream_mutex);
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
     jmethodID start=(*env)->GetMethodID(env,cls,"startDeviceMotion","(JID)Z");
-    int started=(*env)->CallBooleanMethod(env,activity,start,(jlong)object,(jint)generation,(jdouble)interval); (*env)->DeleteLocalRef(env,cls);
+    int started=host_call_boolean(env,start,(jlong)object,(jint)generation,(jdouble)interval); (*env)->DeleteLocalRef(env,cls);
     if (!started) {
         struct MotionDelivery *d=calloc(1,sizeof(*d)); if (!d) stop("Allocation failed",selector);
         d->isa=external_class("_OBJC_CLASS_$_MotionSourceDelivery"); d->stream=s; d->generation=generation; d->handler=(Word)_Block_copy((void *)handler);

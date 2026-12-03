@@ -1,6 +1,4 @@
-/* Darwin arm64 varargs occupy eight-byte stack slots (also long double).
- * NSString %C/%S are UTF-16, unlike Android printf's 32-bit wchar_t. Keep
- * the result in UTF-16 so adjacent %C arguments can form a surrogate pair. */
+/* Darwin varargs use eight-byte stack slots; %C/%S operate on UTF-16. */
 struct FormatText { uint16_t *units; size_t count,capacity; };
 static void format_units(struct FormatText *out,const uint16_t *units,size_t count) {
     if (count>SIZE_MAX/sizeof(uint16_t)-out->count-1) stop("String format too large","NSString");
@@ -63,7 +61,7 @@ static pthread_once_t format_locale_once=PTHREAD_ONCE_INIT;
 static jmethodID format_locale_method;
 static void format_locale_initialize(void) {
     JNIEnv *env=attached_environment("Localized string format");
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     format_locale_method=(*env)->GetMethodID(env,type,"localizedFormatNumber","(JCIII)Ljava/lang/String;");
     (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env) || !format_locale_method) {
@@ -82,7 +80,7 @@ static void format_localized_number(struct FormatText *out,Word value,char code,
     for (unsigned i=0;names[i];++i) if (strchr(flags,names[i])) options|=1<<i;
     pthread_once(&format_locale_once,format_locale_initialize);
     JNIEnv *env=attached_environment("Localized string format");
-    jstring text=(*env)->CallObjectMethod(env,activity,format_locale_method,(jlong)value,(jchar)code,(jint)options,(jint)width,(jint)precision);
+    jstring text=host_call_object(env,format_locale_method,(jlong)value,(jchar)code,(jint)options,(jint)width,(jint)precision);
     if ((*env)->ExceptionCheck(env) || !text) {
         (*env)->ExceptionClear(env); stop("Localized number formatting failed","NSString");
     }
@@ -188,8 +186,7 @@ __attribute__((used,noinline)) static Word foundation_format(Word cls,const char
         if (precision>=0) snprintf(precision_text,sizeof(precision_text),".%d",precision);
         const char *modifier=strchr("diouxX",code) ? (wide ? "ll" : length[0]=='h' ? length : "") : "";
         snprintf(spec,sizeof(spec),"%%%s%d%s%s%c",flags,width,precision_text,modifier,code);
-        /* Most numeric fields fit on the stack. Avoid a FILE and its heap
-         * buffer per field; preserve the exact printf format and Darwin slots. */
+        /* Format numeric fields on the stack while preserving Darwin argument slots. */
         char local[256],*rendered=local;
         int size=format_scalar(local,sizeof(local),spec,code,value,wide);
         if (size<0) stop("String formatting failed",selector);

@@ -47,15 +47,16 @@ static void input_delegate_notify(Word object,unsigned index){struct TextFieldSt
 static void input_selection_changed(Word object){input_delegate_notify(object,6);}
 static void input_release_content(Word);
 static void input_content_changed(Word);
-static void input_report_failure(JNIEnv *env){jclass cls=(*env)->GetObjectClass(env,activity);jmethodID report=(*env)->GetMethodID(env,cls,"guestFailure","(Ljava/lang/String;)V");jstring error=(*env)->NewStringUTF(env,status);(*env)->CallVoidMethod(env,activity,report,error);(*env)->DeleteLocalRef(env,error);(*env)->DeleteLocalRef(env,cls);}
+static void input_report_failure(JNIEnv *env){jclass cls=host_class_local(env);jmethodID report=(*env)->GetMethodID(env,cls,"guestFailure","(Ljava/lang/String;)V");jstring error=(*env)->NewStringUTF(env,status);host_call_void(env,report,error);(*env)->DeleteLocalRef(env,error);(*env)->DeleteLocalRef(env,cls);}
 static void text_field_sync_input(Word object,int show_keyboard) {
     struct TextFieldState *field=text_field_state(object);
-    if(field->multiline || field->visual){ui_input_sync(object);JNIEnv *env=attached_environment("Text editor focus");static jmethodID method;if(!method){jclass cls=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,cls,"focusGuestEditor","(JZ)V");(*env)->DeleteLocalRef(env,cls);}(*env)->CallVoidMethod(env,activity,method,(jlong)object,(jboolean)show_keyboard);return;}
+    if(field->alert_owner){text_accessories_layout(field);ui_alert_field_sync(object,show_keyboard ? 1 : 0);return;}
+    if(field->multiline || field->visual){ui_input_sync(object);JNIEnv *env=attached_environment("Text editor focus");static jmethodID method;if(!method){jclass cls=host_class_local(env);method=(*env)->GetMethodID(env,cls,"focusGuestEditor","(JZ)V");(*env)->DeleteLocalRef(env,cls);}host_call_void(env,method,(jlong)object,(jboolean)show_keyboard);return;}
     JNIEnv *env=attached_environment("UITextField input");
-    jclass cls=(*env)->GetObjectClass(env,activity);
+    jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"syncGuestInput","(JLjava/lang/String;IIIZZ)V");
     jstring text=http_java_string(env,field->properties[0]);
-    (*env)->CallVoidMethod(env,activity,method,(jlong)object,text,(jint)field->properties[13],(jint)field->properties[6],(jint)field->properties[9],field->properties[15] ? JNI_TRUE : JNI_FALSE,show_keyboard ? JNI_TRUE : JNI_FALSE);
+    host_call_void(env,method,(jlong)object,text,(jint)field->properties[13],(jint)field->properties[6],(jint)field->properties[9],field->properties[15] ? JNI_TRUE : JNI_FALSE,show_keyboard ? JNI_TRUE : JNI_FALSE);
     (*env)->DeleteLocalRef(env,text); (*env)->DeleteLocalRef(env,cls);
 }
 static void text_field_sync(Word object) { text_field_sync_input(object,0); }
@@ -63,9 +64,11 @@ static Word text_resign(Word object) {
     if (text_first_responder!=object) return 1;
     struct TextFieldState *field=text_field_state(object);if((!field->multiline || field->editable) && !input_delegate_bool(object,2))return 0;
     text_first_responder=0;
-    JNIEnv *env=attached_environment("UITextField resign"); jclass cls=(*env)->GetObjectClass(env,activity);
+    text_accessories_layout(field);
+    if(field->alert_owner)ui_alert_field_sync(object,-1);
+    JNIEnv *env=attached_environment("UITextField resign"); jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"hideGuestInput","(J)V");
-    (*env)->CallVoidMethod(env,activity,method,(jlong)object); (*env)->DeleteLocalRef(env,cls);
+    host_call_void(env,method,(jlong)object); (*env)->DeleteLocalRef(env,cls);
     if(!field->multiline || field->editable){input_delegate_notify(object,3);platform_notification(field->multiline ? "UITextViewTextDidEndEditingNotification" : "UITextFieldTextDidEndEditingNotification",object,0);}
     return 1;
 }
@@ -97,11 +100,12 @@ static Word input_replace(Word object,Word value) {
     Word delegate=field->properties[12];const char *selector=(field->multiline ? input_delegate_views : input_delegate_fields)[4];Method method=input_callback(field,4);
     if (method && !(((Word (*)(Word,const char *,Word,struct GuestRange,Word))method)(delegate,selector,object,range,replacement)&255)) return field->properties[0];
     if(same_objects(field->properties[0],value))return field->properties[0];
-    field->properties[0]=text_copy(value,"copy");field->attributed=0;++field->revision;
-    field->selection=(struct GuestRange){string_length(value,"Text input")-suffix,0};input_content_changed(object);
+    if(field->multiline)textkit_editor_edit(object,range,replacement);
+    else {field->properties[0]=text_copy(value,"copy");field->attributed=0;++field->revision;}
+    size_t position=string_length(value,"Text input")-suffix,length=string_length(field->properties[0],"Text input");field->selection=(struct GuestRange){position<length ? position : length,0};input_content_changed(object);
     return field->properties[0];
 }
-JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_editGuestInput)(JNIEnv *env,jobject activity,jlong token,jstring value,jboolean submit) {
+JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_editGuestInput)(JNIEnv *env,jobject host_instance,jlong token,jstring value,jboolean submit) {
     if ((Word)token!=text_first_responder) return NULL;
     may_unwind=1; int failed=setjmp(boundary); Word accepted=0;
     if (!failed) {
@@ -123,7 +127,7 @@ JNIEXPORT jboolean JNICALL HOST_JNI(HostActivity_editorFocus)(JNIEnv *env,jobjec
 JNIEXPORT void JNICALL HOST_JNI(HostActivity_editorSelection)(JNIEnv *env,jobject instance,jlong token,jint start,jint end){struct TextFieldState *field=view_state(token)->input;if(!field || field->closed || start<0 || end<start)return;may_unwind=1;int failed=setjmp(boundary);if(!failed && (size_t)end<=string_length(field->properties[0],"Text selection")){struct GuestRange next={(size_t)start,(size_t)(end-start)};if(memcmp(&next,&field->selection,sizeof(next))){field->selection=next;input_delegate_notify(token,6);}}may_unwind=0;if(failed)input_report_failure(env);}
 static void text_insert(Word object,const char *selector,Word replacement){struct TextFieldState *field=text_field_state(object);if(!replacement)return;if(field->multiline && !field->editable)return;Word original=field->properties[0],next=text_replacing_range(original,"stringByReplacingCharactersInRange:withString:",field->selection,replacement);input_replace(object,next);if(field->properties[0]==original)return;if(field->multiline)ui_input_sync(object);else text_field_sync(object);}
 static void text_delete(Word object,const char *selector){struct TextFieldState *field=text_field_state(object);struct GuestRange previous=field->selection;Word original=field->properties[0];if(!field->selection.length){if(!field->selection.location)return;--field->selection.location;field->selection.length=1;struct TextView text=text_view(field->properties[0],selector);if(field->selection.location && text.units[field->selection.location]>=0xdc00 && text.units[field->selection.location]<=0xdfff && text.units[field->selection.location-1]>=0xd800 && text.units[field->selection.location-1]<=0xdbff){--field->selection.location;++field->selection.length;}free(text.owned);}text_insert(object,selector,copy_string(""));if(field->properties[0]==original)field->selection=previous;}
-static void text_editor_dealloc(Word object,const char *selector){struct TextFieldState *field=view_state(object)->input;if(!field)return;if(text_first_responder==object){text_first_responder=0;JNIEnv *env=attached_environment("Text input close");jclass cls=(*env)->GetObjectClass(env,activity);jmethodID method=(*env)->GetMethodID(env,cls,"hideGuestInput","(J)V");(*env)->CallVoidMethod(env,activity,method,(jlong)object);(*env)->DeleteLocalRef(env,cls);}field->closed=1;input_release_content(object);JNIEnv *env=attached_environment("Text input close");jclass cls=(*env)->GetObjectClass(env,activity);jmethodID method=(*env)->GetMethodID(env,cls,"closeGuestEditor","(J)V");(*env)->CallVoidMethod(env,activity,method,(jlong)object);(*env)->DeleteLocalRef(env,cls);}
+static void text_editor_dealloc(Word object,const char *selector){struct TextFieldState *field=view_state(object)->input;if(!field)return;if(text_first_responder==object){text_first_responder=0;JNIEnv *env=attached_environment("Text input close");jclass cls=host_class_local(env);jmethodID method=(*env)->GetMethodID(env,cls,"hideGuestInput","(J)V");host_call_void(env,method,(jlong)object);(*env)->DeleteLocalRef(env,cls);}field->closed=1;touch_cancel_view(object);for(unsigned side=0;side<2;++side){Word accessory=field->accessories[side];field->accessories[side]=0;if(accessory && view_state(accessory)->parent==object)view_remove(accessory);metal_object_release(accessory);}input_release_content(object);JNIEnv *env=attached_environment("Text input close");jclass cls=host_class_local(env);jmethodID method=(*env)->GetMethodID(env,cls,"closeGuestEditor","(J)V");host_call_void(env,method,(jlong)object);(*env)->DeleteLocalRef(env,cls);}
 static Method ui_input_method(Word object,const char *selector,const char *receiver,int class_receiver) {
     if (!receiver || class_receiver) return NULL;
     const char *base=external_base(read_word(object));
@@ -137,7 +141,8 @@ static Method ui_input_method(Word object,const char *selector,const char *recei
     if (!strcmp(selector,"becomeFirstResponder")) return field ? (Method)text_become : (Method)input_no;
     if (!strcmp(selector,"endEditing:")) return (Method)input_end_editing;
     if (field && !strcmp(selector,"hasText")) return (Method)text_has_text;
+    if(field && !multiline && !strcmp(selector,"isEditing"))return (Method)text_is_first;
     if(field && !strcmp(selector,"insertText:"))return (Method)text_insert;if(field && !strcmp(selector,"deleteBackward"))return (Method)text_delete;
-    if(multiline && !strcmp(selector,"dealloc"))return (Method)text_editor_dealloc;
+    if(field && !strcmp(selector,"dealloc"))return (Method)text_editor_dealloc;
     return NULL;
 }

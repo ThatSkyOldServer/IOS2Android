@@ -35,10 +35,11 @@ static Word data_decode_base64(Word cls,const char *selector,Word source,Word op
 }
 static Word data_init_base64(Word object,const char *selector,Word source,Word options) { Word result=data_decode_base64(read_word(object),selector,source,options); free((void *)object); return result; }
 static Word data_copy(Word self,const char *selector) {
-    int mutable=!strcmp(selector,"mutableCopy");
+    int mutable=!strcmp(selector,"mutableCopy") || !strcmp(selector,"mutableCopyWithZone:");
     Word cls=external_class(mutable ? "_OBJC_CLASS_$_NSMutableData" : "_OBJC_CLASS_$_NSData");
-    if (!mutable && read_word(self)==cls) return self;
-    return data_with_bytes(cls,selector,(void *)data_buffer((void *)self),read_word(self+8));
+    if (!mutable && read_word(self)==cls) return metal_object_retain(self);
+    struct DataView view=data_view(self,selector);
+    return data_with_bytes(cls,selector,view.bytes,view.length);
 }
 static void data_reserve(struct HostObject *data,size_t capacity,const char *selector) {
     if (data->isa!=external_class("_OBJC_CLASS_$_NSMutableData")) stop("Mutating immutable data",selector);
@@ -73,7 +74,7 @@ static void data_append_bytes(struct HostObject *data,const char *selector,const
     data->content[0]=old+length;
 }
 static void data_append(struct HostObject *data,const char *selector,struct HostObject *source) {
-    if (source) data_append_bytes(data,selector,(void *)data_buffer(source),source->content[0]);
+    if (source) { struct DataView view=data_view((Word)source,selector);data_append_bytes(data,selector,view.bytes,view.length); }
 }
 static void data_replace(struct HostObject *data,const char *selector,struct GuestRange range,const void *source) {
     check_range(range,data->content[0],selector);
@@ -108,6 +109,7 @@ static Word data_init_url_options(Word self,const char *selector,struct HostObje
     Word result=data_url_options(read_word(self),selector,url,options,error); free((void *)self); return result;
 }
 static Word data_write_file(struct HostObject *data,const char *selector,Word filename,Word options,Word *error) {
+    struct DataView view=data_view((Word)data,selector);
     const char *path=string_bytes(filename,selector);
     if ((options&~(Word)3) || !writable_sandbox_path(path)) return file_failure(error,path,options&~(Word)3 ? ENOTSUP : errno);
     char *temporary=NULL;
@@ -117,10 +119,10 @@ static Word data_write_file(struct HostObject *data,const char *selector,Word fi
         fd=mkstemp(temporary);
     } else fd=open(path,O_WRONLY|O_CREAT|O_CLOEXEC|((options&2) ? O_EXCL : O_TRUNC),0600);
     if (fd<0) { int code=errno; free(temporary); return file_failure(error,path,code); }
-    size_t done=0,length=data->content[0];
+    size_t done=0,length=view.length;
     int code=0;
     while (done<length) {
-        ssize_t count=write(fd,(char *)data_buffer(data)+done,length-done);
+        ssize_t count=write(fd,view.bytes+done,length-done);
         if (count<0 && errno==EINTR) continue;
         if (count<=0) { code=count<0 ? errno : EIO; break; }
         done+=(size_t)count;
@@ -159,9 +161,9 @@ static Method data_method(Word object,const char *selector,const char *receiver,
         if (!strcmp(selector,"initWithBytes:length:")) return (Method)data_init_bytes;
         if (!strcmp(selector,"initWithContentsOfURL:")) return (Method)data_init_url;
         if (!strcmp(selector,"initWithContentsOfURL:options:error:")) return (Method)data_init_url_options;
-        if (!strcmp(selector,"length")) return (Method)array_count;
-        if (!strcmp(selector,"bytes")) return (Method)data_buffer;
-        if (!strcmp(selector,"copy") || !strcmp(selector,"mutableCopy")) return (Method)data_copy;
+        if (!strcmp(selector,"length")) return (Method)data_length;
+        if (!strcmp(selector,"bytes")) return (Method)data_bytes;
+        if (!strcmp(selector,"copy") || !strcmp(selector,"copyWithZone:") || !strcmp(selector,"mutableCopy") || !strcmp(selector,"mutableCopyWithZone:")) return (Method)data_copy;
         if (!strcmp(selector,"getBytes:range:")) return (Method)data_get_range;
         if (!strcmp(selector,"getBytes:length:")) return (Method)data_get_length;
         if (!strcmp(selector,"subdataWithRange:")) return (Method)data_subrange;

@@ -61,10 +61,10 @@ static void net_service_publish(Word object,const char *selector,unsigned option
     if(!service->delivery)service->delivery=loop_function_create(service->loop ? service->loop : core_current_runloop(),net_service_deliver,(void *)object,NULL);
     if((options&~1U) || service->port<1 || !service->type || !service->name || (*domain && strcmp(domain,"local."))){service->state=4;net_service_fail(object,-72004);return;}
     service->state=1;service->options=options;net_service_notify(object,0,0);if(service->state!=1)return;
-    JNIEnv *env=attached_environment(selector);jclass type=(*env)->GetObjectClass(env,activity);jmethodID method=(*env)->GetMethodID(env,type,"publishNetworkService","(JLjava/lang/String;Ljava/lang/String;I[BZ)V");
+    JNIEnv *env=attached_environment(selector);jclass type=host_class_local(env);jmethodID method=(*env)->GetMethodID(env,type,"publishNetworkService","(JLjava/lang/String;Ljava/lang/String;I[BZ)V");
     jstring kind=http_java_string(env,service->type),name=http_java_string(env,service->name);jbyteArray txt=NULL;
     if(service->txt){Word length=read_word(service->txt+8);if(length>INT32_MAX)stop("TXT record too large",selector);txt=(*env)->NewByteArray(env,(jsize)length);if(!txt)stop("Allocation failed",selector);(*env)->SetByteArrayRegion(env,txt,0,(jsize)length,(void *)data_buffer((void *)service->txt));}
-    (*env)->CallVoidMethod(env,activity,method,(jlong)object,kind,name,(jint)service->port,txt,(jboolean)(options&1));(*env)->DeleteLocalRef(env,type);(*env)->DeleteLocalRef(env,kind);(*env)->DeleteLocalRef(env,name);if(txt)(*env)->DeleteLocalRef(env,txt);
+    host_call_void(env,method,(jlong)object,kind,name,(jint)service->port,txt,(jboolean)(options&1));(*env)->DeleteLocalRef(env,type);(*env)->DeleteLocalRef(env,kind);(*env)->DeleteLocalRef(env,name);if(txt)(*env)->DeleteLocalRef(env,txt);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);service->state=4;net_service_fail(object,-72000);}
 }
 static void net_service_schedule(Word object,const char *selector,Word loop,Word mode) {
@@ -75,7 +75,7 @@ static void net_service_unschedule(Word object,const char *selector,Word loop,Wo
 static void net_service_publish_plain(Word object,const char *selector) { net_service_publish(object,selector,0); }
 static void net_service_stop(Word object,const char *selector) {
     struct NetService *service=net_service(object);if(service->state!=1 && service->state!=2)return;service->state=3;
-    JNIEnv *env=attached_environment(selector);jclass type=(*env)->GetObjectClass(env,activity);jmethodID method=(*env)->GetMethodID(env,type,"stopNetworkService","(J)V");(*env)->CallVoidMethod(env,activity,method,(jlong)object);(*env)->DeleteLocalRef(env,type);
+    JNIEnv *env=attached_environment(selector);jclass type=host_class_local(env);jmethodID method=(*env)->GetMethodID(env,type,"stopNetworkService","(J)V");host_call_void(env,method,(jlong)object);(*env)->DeleteLocalRef(env,type);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);service->state=4;net_service_fail(object,-72000);}
 }
 JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_networkServiceEvent)(JNIEnv *env,jobject instance,jlong token,jint event,jint code,jstring name) {
@@ -99,20 +99,31 @@ static Method net_service_method(Word object,const char *selector,const char *re
     if(!strcmp(selector,"removeFromRunLoop:forMode:"))return (Method)net_service_unschedule;
     const char *properties[]={"domain","type","name","port","delegate","TXTRecordData"};for(unsigned i=0;i<COUNT(properties);++i)if(!strcmp(selector,properties[i]))return (Method)net_service_property;return NULL;
 }
-struct Request { Word isa, url, method, headers, body; double timeout; Word policy,body_stream,protocol_properties; unsigned char cookies; };
+struct Request { Word isa, url, method, headers, body; double timeout; Word policy,body_stream,protocol_properties,network_service_type; unsigned char cookies; };
 struct Session { Word isa, configuration, delegate, queue; int invalidated; Word description; };
+static void session_destroy(Word);
 static Word session_ensure_queue(struct Session *);
 static Word cookie_storage_shared(Word);
-static Word default_session_configuration(Word cls) { return host_allocate(cls); }
-struct SessionConfig { Word policy,headers; double request_timeout,resource_timeout; int discretionary,cellular; Word maximum_connections,cookie_storage,url_cache,credential_storage,cookie_policy; int cookies,pipelining; Word background_identifier; };
+static Word response_cache_shared(Word,const char *);
+static Word response_cache_init(Word,const char *,size_t,size_t,Word);
+struct SessionConfig;
+static struct SessionConfig *configuration_values(struct HostObject *);
+static Word default_session_configuration(Word cls) { Word object=host_allocate(cls);configuration_values((void *)object);return object; }
+struct SessionConfig { Word policy,headers; double request_timeout,resource_timeout; int discretionary,cellular; Word maximum_connections,cookie_storage,url_cache,credential_storage,cookie_policy; int cookies,pipelining,sends_launch_events; Word background_identifier;unsigned cache_set; };
+static void configuration_destroy(Word object) {
+    struct SessionConfig *config=(void *)((struct HostObject *)object)->content[0];
+    if(config){Word fields[]={config->headers,config->cookie_storage,config->url_cache,config->credential_storage,config->background_identifier};for(size_t i=0;i<COUNT(fields);++i)dictionary_reference(fields[i],"release");free(config);}free((void *)object);
+}
 static struct SessionConfig *configuration_values(struct HostObject *object) {
+    if(!object || object->isa!=external_class("_OBJC_CLASS_$_NSURLSessionConfiguration"))stop("Native session configuration layout unavailable","NSURLSessionConfiguration");
     if (!object->content[0]) {
         struct SessionConfig *values=calloc(1,sizeof(*values));
         if (!values) stop("Allocation failed","NSURLSessionConfiguration");
         values->request_timeout=60; values->resource_timeout=604800; values->cellular=1;
-        values->maximum_connections=6; values->cookies=1;
+        values->maximum_connections=6; values->cookies=1; values->sends_launch_events=1;
         values->cookie_policy=2;values->cookie_storage=cookie_storage_shared(external_class("_OBJC_CLASS_$_NSHTTPCookieStorage"));
         object->content[0]=(Word)values;
+        allocation_lifetime_init((Word)object,configuration_destroy,0);
     }
     return (void *)object->content[0];
 }
@@ -125,6 +136,8 @@ static Word background_session_configuration(Word cls,const char *selector,Word 
 static Word ephemeral_session_configuration(Word cls) {
     Word object=default_session_configuration(cls);
     configuration_values((void *)object)->cookie_storage=host_allocate(external_class("_OBJC_CLASS_$_NSHTTPCookieStorage"));
+    struct SessionConfig *config=configuration_values((void *)object);config->cache_set=1;
+    config->url_cache=response_cache_init(host_allocate(external_class("_OBJC_CLASS_$_NSURLCache")),"Ephemeral URL cache",4*1024*1024,0,0);
     return object;
 }
 static Word configuration_identifier(struct HostObject *object) { return configuration_values(object)->background_identifier; }
@@ -132,7 +145,7 @@ static void configuration_policy(struct HostObject *object,const char *selector,
 static Word configuration_get_policy(struct HostObject *object) { return configuration_values(object)->policy; }
 static void configuration_discretionary(struct HostObject *object,const char *selector,Word value) { configuration_values(object)->discretionary=value!=0; }
 static Word configuration_get_discretionary(struct HostObject *object) { return configuration_values(object)->discretionary; }
-static void configuration_headers(struct HostObject *object,const char *selector,Word value) { configuration_values(object)->headers=value ? map_copy((void *)value,"copy") : 0; }
+static void configuration_headers(struct HostObject *object,const char *selector,Word value) { struct SessionConfig *config=configuration_values(object);Word next=value ? map_copy((void *)value,"copy") : 0,old=config->headers;config->headers=next;metal_object_release(old); }
 static Word configuration_get_headers(struct HostObject *object) { return configuration_values(object)->headers; }
 static void configuration_timeout(struct HostObject *object,const char *selector,double value) {
     if (!isfinite(value) || value<0) stop("Invalid session timeout",selector);
@@ -150,41 +163,48 @@ static void configuration_integer(struct HostObject *object,const char *selector
         values->maximum_connections=value;
     }
     else if (!strcmp(selector,"setAllowsCellularAccess:")) values->cellular=value!=0;
+    else if (!strcmp(selector,"setSessionSendsLaunchEvents:")) values->sends_launch_events=value!=0;
     else if (!strcmp(selector,"setHTTPShouldSetCookies:")) values->cookies=value!=0;
     else if (!strcmp(selector,"setHTTPShouldUsePipelining:")) values->pipelining=value!=0;
     else if (!strcmp(selector,"setHTTPCookieAcceptPolicy:")) values->cookie_policy=value;
-    else if (!strcmp(selector,"setHTTPCookieStorage:")) values->cookie_storage=value;
-    else if (!strcmp(selector,"setURLCache:")) values->url_cache=value;
-    else values->credential_storage=value;
+    else if (!strcmp(selector,"setHTTPCookieStorage:")) store_strong(&values->cookie_storage,value);
+    else if (!strcmp(selector,"setURLCache:")) { store_strong(&values->url_cache,value);values->cache_set=1; }
+    else store_strong(&values->credential_storage,value);
 }
 static Word configuration_get_integer(struct HostObject *object,const char *selector) {
     struct SessionConfig *values=configuration_values(object);
     if (!strcmp(selector,"HTTPMaximumConnectionsPerHost")) return values->maximum_connections;
     if (!strcmp(selector,"allowsCellularAccess")) return values->cellular;
+    if (!strcmp(selector,"sessionSendsLaunchEvents")) return values->sends_launch_events;
     if (!strcmp(selector,"HTTPShouldSetCookies")) return values->cookies;
     if (!strcmp(selector,"HTTPShouldUsePipelining")) return values->pipelining;
     if (!strcmp(selector,"HTTPCookieAcceptPolicy")) return values->cookie_policy;
     if (!strcmp(selector,"HTTPCookieStorage")) return values->cookie_storage;
-    if (!strcmp(selector,"URLCache")) return values->url_cache;
+    if (!strcmp(selector,"URLCache")) return values->cache_set ? values->url_cache : response_cache_shared(external_class("_OBJC_CLASS_$_NSURLCache"),selector);
     return values->credential_storage;
 }
 static Word configuration_copy(struct HostObject *object) {
     struct HostObject *result=(void *)host_allocate(object->isa);
     *configuration_values(result)=*configuration_values(object);
+    struct SessionConfig *copy=configuration_values(result);
+    copy->headers=copy->headers ? map_copy((void *)copy->headers,"copy") : 0;
+    copy->url_cache=dictionary_reference(copy->cache_set ? copy->url_cache : response_cache_shared(external_class("_OBJC_CLASS_$_NSURLCache"),"Session configuration"),"retain");copy->cache_set=1;
+    copy->cookie_storage=dictionary_reference(copy->cookie_storage,"retain");copy->credential_storage=dictionary_reference(copy->credential_storage,"retain");copy->background_identifier=dictionary_reference(copy->background_identifier,"retain");
     return (Word)result;
 }
 static Word session_create(Word cls,const char *selector,Word configuration,Word delegate,Word queue) {
     struct Session *session=calloc(1,sizeof(*session));
     if (!session) stop("Allocation failed",selector);
     session->isa=cls;
-    session->configuration=configuration_copy((void *)(configuration ? configuration : default_session_configuration(external_class("_OBJC_CLASS_$_NSURLSessionConfiguration"))));
-    session->delegate=delegate;
-    session->queue=queue;
+    Word source=configuration ? configuration : default_session_configuration(external_class("_OBJC_CLASS_$_NSURLSessionConfiguration"));
+    session->configuration=configuration_copy((void *)source);if(!configuration)metal_object_release(source);
+    session->delegate=dictionary_reference(delegate,"retain");session->queue=dictionary_reference(queue,"retain");
+    allocation_lifetime_init((Word)session,session_destroy,0);
     return (Word)session;
 }
 static Word session_delegate(struct Session *session) { return session->delegate; }
 static Word session_queue(struct Session *session) { return session_ensure_queue(session); }
-static Word session_configuration(struct Session *session) { return session->configuration; }
+static Word session_configuration(struct Session *session) { return metal_object_autorelease(configuration_copy((void *)session->configuration)); }
 
 static Word network_url(Word cls,const char *selector,Word string) {
     if (!string) return 0;
@@ -195,77 +215,7 @@ static Word network_url(Word cls,const char *selector,Word string) {
 static Word file_url_factory(Word cls,const char *selector,Word string) { return file_url(string); }
 static Word url_absolute_string(struct HostObject *url) { return url->content[0]; }
 
-static Word request_new(Word cls,const char *selector,Word url,Word policy,double timeout) {
-    if (!url) return 0;
-    struct Request *request=calloc(1,sizeof(*request));
-    if (!request) stop("Allocation failed",selector);
-    request->isa=cls;
-    request->url=url;
-    request->policy=policy;
-    request->timeout=timeout;
-    request->cookies=1;
-    request->method=copy_string("GET");
-    request->headers=empty_map(external_class("_OBJC_CLASS_$_NSMutableDictionary"));
-    return (Word)request;
-}
-
-static Word request_basic(Word cls,const char *selector,Word url) { return request_new(cls,selector,url,0,60); }
-static Word request_init_empty(Word self,const char *selector) {
-    struct Request *request=calloc(1,sizeof(*request));
-    if (!request) stop("Allocation failed",selector);
-    request->isa=read_word(self); request->timeout=60; request->method=copy_string("GET");
-    request->cookies=1;
-    request->headers=empty_map(external_class("_OBJC_CLASS_$_NSMutableDictionary"));
-    free((void *)self); return (Word)request;
-}
-static Word request_url(struct Request *request) { return request->url; }
-static Word request_headers(struct Request *request) { return request->headers; }
-static Word request_method(struct Request *request) { return request->method; }
-static Word request_body(struct Request *request) { return request->body; }
-static Word request_body_stream(struct Request *request) { return request->body_stream; }
-static void request_set_body_stream(struct Request *request,const char *selector,Word stream) { request->body_stream=stream; request->body=0; }
-static Word request_policy(struct Request *request) { return request->policy; }
-static void request_set_policy(struct Request *request,const char *selector,Word policy) { request->policy=policy; }
-static double request_timeout(struct Request *request) { return request->timeout; }
-static unsigned char request_cookies(struct Request *request) { return request->cookies; }
-static void request_set_cookies(struct Request *request,const char *selector,unsigned char value) { request->cookies=value!=0; }
-static void request_set_method(struct Request *request,const char *selector,Word value) { request->method=value; }
-static void request_set_body(struct Request *request,const char *selector,Word value) { request->body=value; request->body_stream=0; }
-static void request_set_url(struct Request *request,const char *selector,Word value) { request->url=value; }
-static void request_set_timeout(struct Request *request,const char *selector,double value) { request->timeout=value; }
-static void request_set_headers(struct Request *request,const char *selector,Word value) { request->headers=value ? map_copy((void *)value,"mutableCopy") : empty_map(external_class("_OBJC_CLASS_$_NSMutableDictionary")); }
-
-static void request_header(struct Request *request,const char *selector,Word value,Word name) {
-    struct GuestMap *headers=(void *)request->headers;
-    const char *wanted=string_bytes(name,selector);
-    for (size_t i=0;i<headers->count;++i) if (!strcasecmp(string_bytes(headers->entries[i].key,selector),wanted)) {
-        name=headers->entries[i].key;
-        if (value && !strcmp(selector,"addValue:forHTTPHeaderField:")) value=append_text(append_text(headers->entries[i].value,selector,copy_string(",")),selector,value);
-        break;
-    }
-    dictionary_subscript(headers,selector,value,name);
-}
-static Word request_header_value(struct Request *request,const char *selector,Word name) {
-    struct GuestMap *headers=(void *)request->headers;
-    for (size_t i=0;i<headers->count;++i) if (!strcasecmp(string_bytes(headers->entries[i].key,selector),string_bytes(name,selector))) return headers->entries[i].value;
-    return 0;
-}
-static Word request_init_url(Word self,const char *selector,Word url,Word policy,double timeout) {
-    Word result=request_new(read_word(self),selector,url,policy,timeout);
-    free((void *)self);
-    return result;
-}
-static Word request_init_basic(Word self,const char *selector,Word url) { return request_init_url(self,selector,url,0,60); }
-
-static Word request_copy(struct Request *request,const char *selector) {
-    struct Request *copy=malloc(sizeof(*copy));
-    if (!copy) stop("Allocation failed",selector);
-    *copy=*request;
-    copy->isa=external_class(!strcmp(selector,"mutableCopy") || !strcmp(selector,"mutableCopyWithZone:") ? "_OBJC_CLASS_$_NSMutableURLRequest" : "_OBJC_CLASS_$_NSURLRequest");
-    copy->headers=map_copy((void *)request->headers,"mutableCopy");
-    if (request->protocol_properties) copy->protocol_properties=map_copy((void *)request->protocol_properties,"mutableCopy");
-    return (Word)copy;
-}
+#include "request_ownership.inc"
 
 static Word protocol_request_property(Word cls,const char *selector,Word key,struct Request *request) {
     return request && request->protocol_properties ? map_get((void *)request->protocol_properties,selector,key) : 0;
@@ -303,10 +253,10 @@ static Method network_method(Word object,const char *selector,const char *receiv
             if (!strcmp(selector,"timeoutIntervalForRequest") || !strcmp(selector,"timeoutIntervalForResource")) return (Method)configuration_get_timeout;
             if (!strcmp(selector,"setHTTPMaximumConnectionsPerHost:") || !strcmp(selector,"setAllowsCellularAccess:") || !strcmp(selector,"setHTTPShouldSetCookies:") ||
                 !strcmp(selector,"setHTTPShouldUsePipelining:") || !strcmp(selector,"setHTTPCookieAcceptPolicy:") || !strcmp(selector,"setHTTPCookieStorage:") ||
-                !strcmp(selector,"setURLCache:") || !strcmp(selector,"setURLCredentialStorage:")) return (Method)configuration_integer;
+                !strcmp(selector,"setURLCache:") || !strcmp(selector,"setURLCredentialStorage:") || !strcmp(selector,"setSessionSendsLaunchEvents:")) return (Method)configuration_integer;
             if (!strcmp(selector,"HTTPMaximumConnectionsPerHost") || !strcmp(selector,"allowsCellularAccess") || !strcmp(selector,"HTTPShouldSetCookies") ||
                 !strcmp(selector,"HTTPShouldUsePipelining") || !strcmp(selector,"HTTPCookieAcceptPolicy") || !strcmp(selector,"HTTPCookieStorage") ||
-                !strcmp(selector,"URLCache") || !strcmp(selector,"URLCredentialStorage")) return (Method)configuration_get_integer;
+                !strcmp(selector,"URLCache") || !strcmp(selector,"URLCredentialStorage") || !strcmp(selector,"sessionSendsLaunchEvents")) return (Method)configuration_get_integer;
         }
     }
     if (!strcmp(receiver,"_OBJC_CLASS_$_NSURLSession")) {
@@ -324,8 +274,8 @@ static Method network_method(Word object,const char *selector,const char *receiv
     int mutable=!strcmp(receiver,"_OBJC_CLASS_$_NSMutableURLRequest");
     if (mutable || !strcmp(receiver,"_OBJC_CLASS_$_NSURLRequest")) {
         if (class_receiver) {
-            if (!strcmp(selector,"requestWithURL:cachePolicy:timeoutInterval:")) return (Method)request_new;
-            if (!strcmp(selector,"requestWithURL:")) return (Method)request_basic;
+            if (!strcmp(selector,"requestWithURL:cachePolicy:timeoutInterval:")) return (Method)request_factory;
+            if (!strcmp(selector,"requestWithURL:")) return (Method)request_basic_factory;
         } else {
             if (!strcmp(selector,"init")) return (Method)request_init_empty;
             if (!strcmp(selector,"initWithURL:cachePolicy:timeoutInterval:")) return (Method)request_init_url;
@@ -337,6 +287,7 @@ static Method network_method(Word object,const char *selector,const char *receiv
             if (!strcmp(selector,"HTTPBody")) return (Method)request_body;
             if (!strcmp(selector,"HTTPBodyStream")) return (Method)request_body_stream;
             if (!strcmp(selector,"cachePolicy")) return (Method)request_policy;
+            if (!strcmp(selector,"networkServiceType")) return (Method)request_network_service_type;
             if (!strcmp(selector,"valueForHTTPHeaderField:")) return (Method)request_header_value;
             if (!strcmp(selector,"timeoutInterval")) return (Method)request_timeout;
             if (!strcmp(selector,"HTTPShouldHandleCookies")) return (Method)request_cookies;
@@ -344,6 +295,7 @@ static Method network_method(Word object,const char *selector,const char *receiv
                 if (!strcmp(selector,"setHTTPShouldHandleCookies:")) return (Method)request_set_cookies;
                 if (!strcmp(selector,"setValue:forHTTPHeaderField:") || !strcmp(selector,"addValue:forHTTPHeaderField:")) return (Method)request_header;
                 if (!strcmp(selector,"setCachePolicy:")) return (Method)request_set_policy;
+                if (!strcmp(selector,"setNetworkServiceType:")) return (Method)request_set_network_service_type;
                 if (!strcmp(selector,"setHTTPBodyStream:")) return (Method)request_set_body_stream;
                 if (!strcmp(selector,"setHTTPMethod:")) return (Method)request_set_method;
                 if (!strcmp(selector,"setHTTPBody:")) return (Method)request_set_body;

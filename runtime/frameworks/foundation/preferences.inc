@@ -1,8 +1,32 @@
  
-struct PreferencesDomain { char *name; Word values; int present; struct PreferencesDomain *next; };
+struct PreferencesDomain { char *name; Word values; int present,shared; struct PreferencesDomain *next; };
 static struct PreferencesDomain *preference_domains;
 static pthread_mutex_t preferences_mutex=PTHREAD_MUTEX_INITIALIZER;
 static Word locale_languages(Word,const char *);
+static Word preferences_group_root(const char *name) {
+    if(!name)return 0;int configured=0;Word root=application_group_path(copy_string(name),&configured);
+    if(!root && (configured || !strncmp(name,"group.",6)))stop("Application group is unavailable or not authorized",name);return root;
+}
+struct PreferencesAccess { int locked,fd; };
+static void preferences_leave(void *context) {
+    struct PreferencesAccess *scope=context;if(!scope)return;
+    if(scope->fd>=0){flock(scope->fd,LOCK_UN);close(scope->fd);}if(scope->locked)pthread_mutex_unlock(&preferences_mutex);free(scope);
+}
+static void preferences_enter(struct PreferencesAccess *scope,const char *name) {
+    pthread_mutex_lock(&preferences_mutex);scope->locked=1;Word root=preferences_group_root(name);if(!root)return;
+    char *path=NULL;if(asprintf(&path,"%s/.preferences.lock",string_bytes(root,"Shared preferences"))<0)stop("Allocation failed","Shared preferences lock");
+    scope->fd=open(path,O_CREAT|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600);free(path);
+    if(scope->fd<0)stop("Cannot open shared preferences lock",name);
+    int result;do{result=flock(scope->fd,LOCK_EX);}while(result<0 && errno==EINTR);if(result)stop("Cannot lock shared preferences",name);
+}
+#define PREFERENCES_SCOPE(domain_name) \
+    struct PreferencesAccess *access_scope=calloc(1,sizeof(*access_scope)); \
+    if(!access_scope)stop("Allocation failed","Preferences scope"); \
+    access_scope->fd=-1; \
+    GUEST_CALL_BOUNDARY(preferences_call)={.previous=active_guest_call_boundary,.unwind_cleanup=preferences_leave,.unwind_state=access_scope}; \
+    active_guest_call_boundary=&preferences_call; \
+    if(setjmp(preferences_call.environment)){active_guest_call_boundary=preferences_call.previous;preferences_leave(access_scope);propagate_guest_failure();} \
+    preferences_enter(access_scope,domain_name)
 
 static Word defaults_system_value(Word key,const char *selector) {
      
@@ -53,7 +77,9 @@ static plist_t object_property_list(Word object,Word *ancestors,unsigned depth) 
     return result;
 }
 static Word preferences_path(const char *domain) {
-    Word directory=append_path(directory_path(5),"Preferences",copy_string("Preferences"));
+    Word root=preferences_group_root(domain),library=root ? append_path(root,"Group library",copy_string("Library")) : directory_path(5);
+    if(root && mkdir(string_bytes(library,"Group library"),0700) && errno!=EEXIST)stop("Cannot create shared library",domain);
+    Word directory=append_path(library,"Preferences",copy_string("Preferences"));
     const char *path=string_bytes(directory,"Preferences");
     if (mkdir(path,0700) && errno!=EEXIST) stop("Cannot create preferences directory",path);
     Word name=percent_encode(copy_string(domain),NULL,NULL);
@@ -61,10 +87,10 @@ static Word preferences_path(const char *domain) {
 }
 static Word legacy_preferences(const char *domain) {
     JNIEnv *env=attached_environment("NSUserDefaults migration");
-    jclass cls=(*env)->GetObjectClass(env,activity);
+    jclass cls=host_class_local(env);
     jmethodID load=(*env)->GetMethodID(env,cls,"legacyDefaults","(Ljava/lang/String;)Ljava/lang/String;");
     jstring name=(*env)->NewStringUTF(env,domain);
-    jstring encoded=(*env)->CallObjectMethod(env,activity,load,name);
+    jstring encoded=host_call_object(env,load,name);
     (*env)->DeleteLocalRef(env,name); (*env)->DeleteLocalRef(env,cls);
     if (!encoded) return empty_map(external_class("_OBJC_CLASS_$_NSMutableDictionary"));
     Word text=string_from_java(env,encoded,"NSUserDefaults migration");
@@ -79,16 +105,23 @@ static Word legacy_preferences(const char *domain) {
     return result;
 }
 static struct PreferencesDomain *preferences_domain(const char *name) {
-    for (struct PreferencesDomain *entry=preference_domains;entry;entry=entry->next) if (!strcmp(entry->name,name)) return entry;
-    struct PreferencesDomain *entry=calloc(1,sizeof(*entry));
+    struct PreferencesDomain *entry=preference_domains;
+    while(entry && strcmp(entry->name,name))entry=entry->next;
+    if(entry && !entry->shared)return entry;
+    if(entry){Word path=preferences_path(name);entry->present=access(string_bytes(path,"Shared preferences"),F_OK)==0;
+        Word values=dictionary_from_file(external_class("_OBJC_CLASS_$_NSMutableDictionary"),"Shared preferences",path);
+        if(!values && entry->present)stop("Invalid shared preference property list",name);
+        Word previous=entry->values;entry->values=values ? values : empty_map(external_class("_OBJC_CLASS_$_NSMutableDictionary"));metal_object_release(previous);return entry;}
+    entry=calloc(1,sizeof(*entry));
     if (!entry) stop("Allocation failed","NSUserDefaults domain");
     entry->name=strdup(name);
+    entry->shared=preferences_group_root(name)!=0;
     Word path=preferences_path(name);
     const char *filename=string_bytes(path,"NSUserDefaults");
     entry->present=access(filename,F_OK)==0;
     entry->values=dictionary_from_file(external_class("_OBJC_CLASS_$_NSMutableDictionary"),"NSUserDefaults",path);
     if (!entry->values && entry->present) stop("Invalid preference property list",name);
-    if (!entry->values) entry->values=legacy_preferences(name);
+    if (!entry->values) entry->values=entry->shared ? empty_map(external_class("_OBJC_CLASS_$_NSMutableDictionary")) : legacy_preferences(name);
     if (map_count((void *)entry->values)) entry->present=1;
     entry->next=preference_domains; preference_domains=entry;
     return entry;
@@ -112,11 +145,12 @@ static void save_preferences(struct PreferencesDomain *domain) {
     domain->present=1;
 }
 static Word defaults_get(struct HostObject *object,const char *selector,Word key) {
-    pthread_mutex_lock(&preferences_mutex);
+    PREFERENCES_SCOPE(preferences_name(object));
     struct PreferencesDomain *domain=preferences_domain(preferences_name(object));
     Word value=map_get((void *)domain->values,selector,key);
     Word registered=object->content[1] ? map_get((void *)object->content[1],selector,key) : 0;
-    pthread_mutex_unlock(&preferences_mutex);
+    if(value && domain->shared)value=metal_object_autorelease(metal_object_retain(value));
+    active_guest_call_boundary=preferences_call.previous;preferences_leave(access_scope);
     if (!value) value=defaults_system_value(key,selector);
     return value ? value : registered;
 }
@@ -128,12 +162,11 @@ static void defaults_set(struct HostObject *object,const char *selector,Word val
         if (!node) stop("Invalid preference value",selector);
         copy=plist_object(node,0); plist_free(node);
     }
-    pthread_mutex_lock(&preferences_mutex);
+    PREFERENCES_SCOPE(preferences_name(object));
     struct PreferencesDomain *domain=preferences_domain(preferences_name(object));
     if (copy) map_set((void *)domain->values,selector,copy,key);
     else dictionary_remove((void *)domain->values,selector,key);
     save_preferences(domain);
-    pthread_mutex_unlock(&preferences_mutex);
 }
 static void defaults_remove(struct HostObject *object,const char *selector,Word key) { defaults_set(object,selector,0,key); }
 static void defaults_set_integer(struct HostObject *object,const char *selector,Word value,Word key) { defaults_set(object,selector,number_integer(value),key); }
@@ -167,36 +200,35 @@ static Word defaults_get_bool(struct HostObject *object,const char *selector,Wor
     return 0;
 }
 static void defaults_register(struct HostObject *object,const char *selector,struct GuestMap *values) {
-    pthread_mutex_lock(&preferences_mutex);
+    PREFERENCES_SCOPE(NULL);
     if (!object->content[1]) object->content[1]=empty_map(external_class("_OBJC_CLASS_$_NSMutableDictionary"));
     dictionary_merge((void *)object->content[1],selector,values);
-    pthread_mutex_unlock(&preferences_mutex);
 }
 static Word defaults_persistent(Word object,const char *selector,Word name) {
-    pthread_mutex_lock(&preferences_mutex);
+    PREFERENCES_SCOPE(string_bytes(name,selector));
     struct PreferencesDomain *domain=preferences_domain(string_bytes(name,selector));
     Word result=domain->present ? map_copy((void *)domain->values,"copy") : 0;
-    pthread_mutex_unlock(&preferences_mutex);
     return result;
 }
 static void defaults_set_domain(Word object,const char *selector,struct GuestMap *values,Word name) {
-    pthread_mutex_lock(&preferences_mutex);
+    PREFERENCES_SCOPE(string_bytes(name,selector));
     struct PreferencesDomain *domain=preferences_domain(string_bytes(name,selector));
-    domain->values=values ? map_copy(values,"mutableCopy") : empty_map(external_class("_OBJC_CLASS_$_NSMutableDictionary"));
+    Word previous=domain->values;domain->values=values ? map_copy(values,"mutableCopy") : empty_map(external_class("_OBJC_CLASS_$_NSMutableDictionary"));metal_object_release(previous);
     save_preferences(domain);
-    pthread_mutex_unlock(&preferences_mutex);
 }
 static Word defaults_dictionary(struct HostObject *object,const char *selector) {
     Word language_key=copy_string("AppleLanguages"),languages=defaults_system_value(language_key,selector);
-    pthread_mutex_lock(&preferences_mutex);
+    PREFERENCES_SCOPE(preferences_name(object));
     struct PreferencesDomain *domain=preferences_domain(preferences_name(object));
     struct GuestMap *result=(void *)(object->content[1] ? map_copy((void *)object->content[1],"copy") : empty_map(external_class("_OBJC_CLASS_$_NSDictionary")));
     if (languages) map_set(result,selector,languages,language_key);
     dictionary_merge(result,selector,(void *)domain->values);
-    pthread_mutex_unlock(&preferences_mutex);
     return (Word)result;
 }
-static Word defaults_suite(struct HostObject *object,const char *selector,Word suite) { object->content[0]=suite; return (Word)object; }
+static Word defaults_suite(struct HostObject *object,const char *selector,Word suite) {
+    if(suite){int configured=0;Word path=application_group_path(suite,&configured);if(!path && (configured || !strncmp(string_bytes(suite,selector),"group.",6)))return 0;}
+    Word next=suite ? text_copy(suite,"copy") : 0,previous=object->content[0];object->content[0]=next;dictionary_reference(previous,"release");return (Word)object;
+}
 static Method preferences_method(Word object,const char *selector,const char *receiver,int class_receiver) {
     if (!receiver || class_receiver || strcmp(receiver,"_OBJC_CLASS_$_NSUserDefaults")) return NULL;
     if (!strcmp(selector,"initWithSuiteName:")) return (Method)defaults_suite;
@@ -220,3 +252,4 @@ static Method preferences_method(Word object,const char *selector,const char *re
     if (!strcmp(selector,"synchronize")) return (Method)synchronized_defaults;
     return NULL;
 }
+#undef PREFERENCES_SCOPE

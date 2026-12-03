@@ -14,7 +14,7 @@ static int32_t common_crypt(uint32_t operation,uint32_t algorithm,uint32_t optio
     }
     if (block && (!(options&1) || operation==1) && input_size%block) return -4303;
     JNIEnv *env=attached_environment("CCCrypt");
-    jclass cls=(*env)->GetObjectClass(env,activity);
+    jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"crypt","(III[B[B[B[I)[B");
     jbyteArray key_bytes=(*env)->NewByteArray(env,(jsize)key_size),iv_bytes=NULL,data=NULL,result=NULL;
     jintArray state=NULL; int32_t status=-4302;
@@ -24,7 +24,7 @@ static int32_t common_crypt(uint32_t operation,uint32_t algorithm,uint32_t optio
     (*env)->SetByteArrayRegion(env,key_bytes,0,(jsize)key_size,key);
     if (iv_bytes && iv) (*env)->SetByteArrayRegion(env,iv_bytes,0,(jsize)block,iv);
     if (input_size) (*env)->SetByteArrayRegion(env,data,0,(jsize)input_size,input);
-    result=(*env)->CallObjectMethod(env,activity,method,(jint)operation,(jint)algorithm,(jint)options,key_bytes,iv_bytes,data,state);
+    result=host_call_object(env,method,(jint)operation,(jint)algorithm,(jint)options,key_bytes,iv_bytes,data,state);
     if ((*env)->ExceptionCheck(env)) goto cleanup;
     jint reported; (*env)->GetIntArrayRegion(env,state,0,1,&reported); status=reported;
     if (!status) {

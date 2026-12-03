@@ -1,6 +1,6 @@
-/* Controller identities come from the original archives. */
 #include "storyboard_catalogue.h"
 struct StoryboardResource { Word isa,bundle,metadata,name,scenes,path; };
+static Word nib_storyboard_controller(struct StoryboardResource *,Word,Word,const char *);
 static Word storyboard_catalogue;
 static pthread_once_t storyboard_catalogue_once=PTHREAD_ONCE_INIT;
 static void storyboard_catalogue_load(void) {
@@ -56,8 +56,10 @@ static Word storyboard_instantiate(struct StoryboardResource *board,const char *
     struct GuestMap *scene=(void *)(identifier ? map_get((void *)board->scenes,selector,identifier) : 0);
     if (!nib || !scene) stop("Storyboard scene identifier was not found",identifier ? string_bytes(identifier,selector) : selector);
     Word class_name_value=map_get(scene,selector,copy_string("class"));
-    Word cls=class_from_name(string_bytes(class_name_value,selector));
-    if (!cls) stop("Unknown archived storyboard controller class",string_bytes(class_name_value,selector));
+    Word base=external_class("_OBJC_CLASS_$_UIViewController");
+    Word cls=class_name_value ? class_from_name(string_bytes(class_name_value,selector)) : base;
+    if (!cls || !class_inherits(cls,base))stop("Invalid archived controller class",string_bytes(identifier,selector));
+    if(!map_get(scene,selector,copy_string("viewGraph"))){Word decoded=nib_storyboard_controller(board,nib,cls,selector);storyboard_attach_controller(board,decoded,scene);return decoded;}
     Word controller=(in_image(cls) || dynamic_class(cls)) ? guest_object(cls) : host_allocate(cls);
     storyboard_attach_controller(board,controller,scene);
     view_state(controller)->deferred_storyboard=1;

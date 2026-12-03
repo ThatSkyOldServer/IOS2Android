@@ -1,5 +1,6 @@
  
 #define VKD(name) ({ static PFN_##name cached; PFN_##name fn=__atomic_load_n(&cached,__ATOMIC_ACQUIRE); if (!fn) { fn=(PFN_##name)vulkan.get_device_proc(vulkan.device,#name); __atomic_store_n(&cached,fn,__ATOMIC_RELEASE); } fn; })
+#include "spirv_output.inc"
 struct MetalPipelineKey {
     VkPrimitiveTopology topology;
     VkCullModeFlags cull;
@@ -20,9 +21,11 @@ struct MetalPipeline {
     struct MetalResource object;
     struct MetalFunction *vertex,*fragment;
     struct MetalDescriptorLayouts *descriptor_layouts;
-    unsigned dynamic_uniform,dynamic_storage,dynamic_count,*dynamic_slots[2],descriptor_counts[7];
+    unsigned dynamic_uniform,dynamic_storage,dynamic_count,*dynamic_slots[2],descriptor_counts[8],fetch_mask;
     VkPipelineLayout layout;
     VkPipeline compute_fallback;
+    VkShaderModule xr_fragment;
+    uint32_t xr_alpha_mask;
     VkRenderPass pass;
     VkVertexInputBindingDescription bindings[31];
     VkVertexInputAttributeDescription attributes[31];
@@ -57,7 +60,7 @@ static void metal_pipeline_cache_initialize(void){
 }
 static void metal_pipeline_request_save(void){
     if(!shader_cache_directory || __atomic_exchange_n(&metal_pipeline_save_pending,1,__ATOMIC_ACQ_REL))return;
-    JNIEnv *env=attached_environment("Pipeline cache persistence");static jmethodID method;if(!method){jclass type=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,type,"schedulePipelineCacheSave","()V");(*env)->DeleteLocalRef(env,type);}(*env)->CallVoidMethod(env,activity,method);
+    JNIEnv *env=attached_environment("Pipeline cache persistence");static jmethodID method;if(!method){jclass type=host_class_local(env);method=(*env)->GetMethodID(env,type,"schedulePipelineCacheSave","()V");(*env)->DeleteLocalRef(env,type);}host_call_void(env,method);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);__atomic_store_n(&metal_pipeline_save_pending,0,__ATOMIC_RELEASE);LOG("Vulkan pipeline cache save scheduling failed");}
 }
 static VkResult metal_cached_compile(unsigned compute,uint32_t count,const void *info,VkPipeline *output){
@@ -71,7 +74,7 @@ struct MetalGraphicsKey {
     VkVertexInputAttributeDescription attributes[31];
     VkPipelineColorBlendAttachmentState blend[8];
     VkFormat colors[8],depth_format;
-    uint32_t binding_count,attribute_count,color_count;
+    uint32_t binding_count,attribute_count,color_count,xr_alpha_mask;
     VkSampleCountFlagBits samples;
     unsigned rasterization,alpha_coverage,alpha_one,dynamic_uniform,dynamic_storage;
     VkPrimitiveTopology topology; VkCullModeFlags cull; VkFrontFace front; VkPolygonMode polygon; unsigned clamp;
@@ -83,13 +86,13 @@ struct MetalGraphicsPipeline { struct MetalGraphicsKey key; VkPipeline pipeline;
 static struct MetalGraphicsPipeline *metal_graphics_pipelines;
 static VkResult metal_graphics_acquire(const struct MetalPipeline *pipeline,const struct MetalPipelineKey *state,
         const VkGraphicsPipelineCreateInfo *info,struct MetalGraphicsPipeline **output) {
-    /* Only variant creation uses this registry. Draws keep their existing local
-     * lookup; equivalent Metal objects retain independent labels and lifetime. */
+    /* Share pipeline variants while preserving independent Metal object lifetimes. */
     struct MetalGraphicsKey key={0};
     key.vertex=pipeline->vertex->spec;key.fragment=pipeline->fragment ? pipeline->fragment->spec : NULL;
     memcpy(key.bindings,pipeline->bindings,sizeof(key.bindings));memcpy(key.attributes,pipeline->attributes,sizeof(key.attributes));
     memcpy(key.blend,pipeline->blend,sizeof(key.blend));memcpy(key.colors,pipeline->colors,sizeof(key.colors));
     key.depth_format=pipeline->depth_format;key.binding_count=pipeline->binding_count;key.attribute_count=pipeline->attribute_count;key.color_count=pipeline->color_count;
+    key.xr_alpha_mask=pipeline->xr_alpha_mask;
     key.samples=pipeline->samples;key.rasterization=pipeline->rasterization;key.alpha_coverage=pipeline->alpha_coverage;key.alpha_one=pipeline->alpha_one;
     key.dynamic_uniform=pipeline->dynamic_uniform;key.dynamic_storage=pipeline->dynamic_storage;
     key.topology=state->topology;key.cull=state->cull;key.front=state->front;key.polygon=state->polygon;key.clamp=state->clamp;
@@ -250,7 +253,7 @@ static VkDescriptorType metal_pipeline_binding_type(const struct MetalPipeline *
 }
 static unsigned metal_descriptor_kind_index(VkDescriptorType type) {
     return type==VK_DESCRIPTOR_TYPE_SAMPLER ? 0 : type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ? 1 : type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ? 2 :
-        type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ? 4 : type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ? 5 : type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? 6 : 3;
+        type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ? 4 : type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ? 5 : type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? 6 : type==VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ? 7 : 3;
 }
 static VkResult metal_pipeline_layout(struct MetalPipeline *pipeline) {
     pipeline->descriptor_layouts=calloc(1,sizeof(*pipeline->descriptor_layouts));
@@ -280,6 +283,10 @@ static VkResult metal_pipeline_layout(struct MetalPipeline *pipeline) {
             const struct ShaderBindingSpec *binding=&shader_bindings[function->spec->first_binding+i];
             VkDescriptorType type=metal_pipeline_binding_type(pipeline,binding->type);
             ++pipeline->descriptor_counts[metal_descriptor_kind_index(type)];
+            if (type==VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                if (!stage_index || binding->metal_index>=8) { free(bindings); free(samplers); return VK_ERROR_FEATURE_NOT_PRESENT; }
+                pipeline->fetch_mask|=1U<<binding->metal_index;
+            }
             bindings[i]=(VkDescriptorSetLayoutBinding){.binding=binding->binding,.descriptorType=type,
                 .descriptorCount=1,.stageFlags=function->compute_fallback ? VK_SHADER_STAGE_COMPUTE_BIT : stage_index ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT};
             if (type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
@@ -313,16 +320,39 @@ static const VkSubpassDependency metal_attachment_dependency={
     .srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
     .dstAccessMask=VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
     .dependencyFlags=VK_DEPENDENCY_BY_REGION_BIT};
+static unsigned metal_attachment_dependencies(unsigned fetch,VkSubpassDependency dependencies[2]) {
+    dependencies[0]=metal_attachment_dependency;
+    if(!fetch)return 1;
+    dependencies[0].dstStageMask|=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dependencies[0].dstAccessMask|=VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+    if(vulkan.raster_order_color)return 1;
+    /* Make prior color writes visible to input attachment reads. */
+    dependencies[1]=(VkSubpassDependency){.srcSubpass=0,.dstSubpass=0,
+        .srcStageMask=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        .srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask=VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+        .dependencyFlags=VK_DEPENDENCY_BY_REGION_BIT};
+    return 2;
+}
 static VkResult metal_pipeline_pass(struct MetalPipeline *pipeline) {
-    VkAttachmentDescription attachments[9]={0}; VkAttachmentReference colors[8],depth={VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkAttachmentDescription attachments[9]={0}; VkAttachmentReference colors[8],inputs[8],depth={VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     unsigned count=0;
+    if (pipeline->fetch_mask && (!vulkan.framebuffer_fetch || (pipeline->fetch_mask>>pipeline->color_count) || pipeline->samples!=VK_SAMPLE_COUNT_1_BIT ||
+        __builtin_popcount(pipeline->fetch_mask)>vulkan.properties.limits.maxPerStageDescriptorInputAttachments ||
+        __builtin_popcount(pipeline->fetch_mask)>vulkan.properties.limits.maxDescriptorSetInputAttachments)) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if(pipeline->fetch_mask && !vulkan.raster_order_color && (!pipeline->vertex->split_safe || !pipeline->fragment->split_safe))return VK_ERROR_FEATURE_NOT_PRESENT;
     for (unsigned i=0;i<pipeline->color_count;++i) {
-        colors[i]=(VkAttachmentReference){VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkImageLayout layout=(pipeline->fetch_mask&(1U<<i)) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colors[i]=(VkAttachmentReference){VK_ATTACHMENT_UNUSED,layout};
+        inputs[i]=(VkAttachmentReference){VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_GENERAL};
+        if ((pipeline->fetch_mask&(1U<<i)) && !pipeline->colors[i]) return VK_ERROR_FEATURE_NOT_PRESENT;
         if (!pipeline->colors[i]) continue;
         colors[i].attachment=count;
+        if (pipeline->fetch_mask&(1U<<i)) inputs[i].attachment=count;
         attachments[count++]=(VkAttachmentDescription){.format=pipeline->colors[i],.samples=pipeline->samples,
             .loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,.storeOp=VK_ATTACHMENT_STORE_OP_STORE,.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-            .stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE,.initialLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            .stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE,.initialLayout=layout,.finalLayout=layout};
     }
     if (pipeline->depth_format) {
         depth.attachment=count;
@@ -330,10 +360,13 @@ static VkResult metal_pipeline_pass(struct MetalPipeline *pipeline) {
             .loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,.storeOp=VK_ATTACHMENT_STORE_OP_STORE,.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,
             .stencilStoreOp=VK_ATTACHMENT_STORE_OP_STORE,.initialLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,.finalLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     }
-    VkSubpassDescription subpass={.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,.colorAttachmentCount=pipeline->color_count,.pColorAttachments=colors,
+    VkSubpassDescription subpass={.flags=pipeline->fetch_mask && vulkan.raster_order_color ? VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT : 0,
+        .pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,.colorAttachmentCount=pipeline->color_count,.pColorAttachments=colors,
+        .inputAttachmentCount=pipeline->fetch_mask ? pipeline->color_count : 0,.pInputAttachments=pipeline->fetch_mask ? inputs : NULL,
         .pDepthStencilAttachment=pipeline->depth_format ? &depth : NULL};
+    VkSubpassDependency dependencies[2];unsigned dependency_count=metal_attachment_dependencies(pipeline->fetch_mask,dependencies);
     VkRenderPassCreateInfo info={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,.attachmentCount=count,.pAttachments=attachments,.subpassCount=1,.pSubpasses=&subpass,
-        .dependencyCount=1,.pDependencies=&metal_attachment_dependency};
+        .dependencyCount=dependency_count,.pDependencies=dependencies};
     return VKD(vkCreateRenderPass)(vulkan.device,&info,NULL,&pipeline->pass);
 }
 static int metal_pipeline_key_equal(const struct MetalPipelineKey *a,const struct MetalPipelineKey *b) {
@@ -349,7 +382,7 @@ static VkResult metal_pipeline_variant(struct MetalPipeline *pipeline,const stru
     variant->key=*key;
     VkPipelineShaderStageCreateInfo stages[2]={
         {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_VERTEX_BIT,.module=pipeline->vertex->module,.pName=pipeline->vertex->spec->spirv_entry},
-        {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_FRAGMENT_BIT,.module=pipeline->fragment ? pipeline->fragment->module : VK_NULL_HANDLE,.pName=pipeline->fragment ? pipeline->fragment->spec->spirv_entry : NULL}
+        {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_FRAGMENT_BIT,.module=pipeline->xr_fragment ? pipeline->xr_fragment : pipeline->fragment ? pipeline->fragment->module : VK_NULL_HANDLE,.pName=pipeline->fragment ? pipeline->fragment->spec->spirv_entry : NULL}
     };
     VkPipelineVertexInputStateCreateInfo vertex={.sType=VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         .vertexBindingDescriptionCount=pipeline->binding_count,.pVertexBindingDescriptions=pipeline->bindings,
@@ -365,6 +398,7 @@ static VkResult metal_pipeline_variant(struct MetalPipeline *pipeline,const stru
     VkPipelineDepthStencilStateCreateInfo depth=key->depth ? key->depth->state : (VkPipelineDepthStencilStateCreateInfo){
         .sType=VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,.depthCompareOp=VK_COMPARE_OP_ALWAYS,.maxDepthBounds=1};
     VkPipelineColorBlendStateCreateInfo blend={.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .flags=pipeline->fetch_mask && vulkan.raster_order_color ? VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT : 0,
         .attachmentCount=pipeline->color_count,.pAttachments=pipeline->blend};
     const VkDynamicState dynamic_states[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_BLEND_CONSTANTS,VK_DYNAMIC_STATE_DEPTH_BIAS,
         VK_DYNAMIC_STATE_STENCIL_REFERENCE};
@@ -382,6 +416,7 @@ static VkResult metal_pipeline_variant(struct MetalPipeline *pipeline,const stru
     pthread_mutex_unlock(&pipeline->mutex); return result;
 }
 static void metal_pipeline_dispose(struct MetalPipeline *pipeline) {
+    if (pipeline->xr_fragment) VKD(vkDestroyShaderModule)(vulkan.device,pipeline->xr_fragment,NULL);
     if (pipeline->compute_fallback) VKD(vkDestroyPipeline)(vulkan.device,pipeline->compute_fallback,NULL);
     struct MetalPipelineVariant *variant=pipeline->variants;
     while (variant) {
@@ -438,6 +473,7 @@ static Word metal_pipeline_new(Word device,const char *selector,struct MetalDesc
         blend->colorBlendOp=(VkBlendOp)rgb; blend->alphaBlendOp=(VkBlendOp)alpha;
         blend->colorWriteMask=((write&8)>>3)|((write&4)>>1)|((write&2)<<1)|((write&1)<<3);
         pipeline->colors[i]=format; pipeline->color_count=i+1;
+        if(pixel>=552 && pixel<=555)pipeline->xr_alpha_mask|=1U<<i;
     }
     if (pipeline->color_count>vulkan.properties.limits.maxColorAttachments || (pipeline->color_count && !(samples&vulkan.properties.limits.framebufferColorSampleCounts))) {
         snprintf(reason,sizeof(reason),"Color attachment count/sample count exceeds device limits"); goto failed;
@@ -453,6 +489,15 @@ static Word metal_pipeline_new(Word device,const char *selector,struct MetalDesc
             (stencil && !(samples&vulkan.properties.limits.framebufferStencilSampleCounts))) {
             snprintf(reason,sizeof(reason),"Unsupported depth/stencil format %lu/%lu samples=%lu",depth,stencil,samples); goto failed;
         }
+    }
+    if(pipeline->fragment && pipeline->xr_alpha_mask) {
+        const struct ShaderSpec *spec=pipeline->fragment->spec;size_t size=0;
+        uint32_t *code=metal_spirv_clamp_alpha((const uint32_t *)(guest_spirv_data+spec->spirv_offset),
+            spec->spirv_size,spec->spirv_entry,pipeline->xr_alpha_mask,&size);
+        if(!code){snprintf(reason,sizeof(reason),"Unsupported XR fragment output interface: %s",spec->name);goto failed;}
+        VkShaderModuleCreateInfo module={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=size,.pCode=code};
+        VkResult compiled=VKD(vkCreateShaderModule)(vulkan.device,&module,NULL,&pipeline->xr_fragment);free(code);
+        if(compiled!=VK_SUCCESS){snprintf(reason,sizeof(reason),"XR fragment module creation failed: %d",compiled);goto failed;}
     }
     VkResult result=metal_pipeline_layout(pipeline);
     if (pipeline->vertex->compute_fallback) {

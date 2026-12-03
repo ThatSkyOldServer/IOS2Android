@@ -202,9 +202,14 @@ final class TextInput implements View.OnAttachStateChangeListener,
                     if((type&InputType.TYPE_MASK_CLASS)==InputType.TYPE_CLASS_TEXT){if(!entrySingle)type|=InputType.TYPE_TEXT_FLAG_MULTI_LINE;if(o[5]==1)type|=InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;else type|=InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;if(o[6]==1)type|=InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;}
                     if(configuredType!=type){editor.setInputType(type);keyListener=editor.getKeyListener();configuredType=type;}
                     editor.setSingleLine(entrySingle);editor.setGravity((entrySingle ? android.view.Gravity.CENTER_VERTICAL : android.view.Gravity.TOP)|android.view.Gravity.START);editor.setHint(hint);
+                    if(!entrySingle && o.length>25){editor.setMaxLines(o[24]==0 ? Integer.MAX_VALUE : o[24]);editor.setEllipsize(o[25]<3 ? null : o[25]==3 ? android.text.TextUtils.TruncateAt.START : o[25]==5 ? android.text.TextUtils.TruncateAt.MIDDLE : android.text.TextUtils.TruncateAt.END);}
                     editor.setTextIsSelectable(selectable && !editable);editor.setKeyListener(editable ? keyListener : null);editor.setCursorVisible(editable);editor.setShowSoftInputOnFocus(editable);
                     editor.setImeOptions(o[8]==0 ? EditorInfo.IME_ACTION_NONE|EditorInfo.IME_FLAG_NO_FULLSCREEN|EditorInfo.IME_FLAG_NO_EXTRACT_UI : TextInput.options(o[8]));
                     editor.setTextColor(o[13]);editor.setBackgroundColor(o[14]);editor.setTextAlignment(o[12]==1 ? View.TEXT_ALIGNMENT_CENTER : o[12]==2 ? View.TEXT_ALIGNMENT_TEXT_END : View.TEXT_ALIGNMENT_TEXT_START);
+                    if(o.length>23){int tint=o[23];editor.setHighlightColor((tint&0x00ffffff)|0x40000000);
+                        if(android.os.Build.VERSION.SDK_INT>=29){android.graphics.drawable.Drawable cursor=editor.getTextCursorDrawable();if(cursor!=null){cursor=cursor.mutate();cursor.setTint(tint);editor.setTextCursorDrawable(cursor);}
+                            android.graphics.drawable.Drawable left=editor.getTextSelectHandleLeft(),right=editor.getTextSelectHandleRight(),center=editor.getTextSelectHandle();
+                            if(left!=null){left=left.mutate();left.setTint(tint);editor.setTextSelectHandleLeft(left);}if(right!=null){right=right.mutate();right.setTint(tint);editor.setTextSelectHandleRight(right);}if(center!=null){center=center.mutate();center.setTint(tint);editor.setTextSelectHandle(center);}}}
                     int links=editable ? 0 : ((o[11]&1)!=0 ? android.text.util.Linkify.PHONE_NUMBERS : 0)|((o[11]&2)!=0 ? android.text.util.Linkify.WEB_URLS|android.text.util.Linkify.EMAIL_ADDRESSES : 0)|((o[11]&4)!=0 ? android.text.util.Linkify.MAP_ADDRESSES : 0);
                     if(text!=null){editor.setText(text);if(links!=0)android.text.util.Linkify.addLinks(editor.getText(),links);}
                     if(!editable && selectable && links!=0)editor.setMovementMethod(android.text.method.LinkMovementMethod.getInstance());else if(selectable || editable)editor.setMovementMethod(android.text.method.ArrowKeyMovementMethod.getInstance());else editor.setMovementMethod(null);
@@ -221,6 +226,10 @@ final class TextInput implements View.OnAttachStateChangeListener,
         private final class Editor extends EditText {
             Entry entry;
             Editor(android.content.Context context){super(context);}
+            @Override public boolean dispatchTouchEvent(android.view.MotionEvent event){
+                return entry==null ? super.dispatchTouchEvent(event) :
+                    HostActivity.dispatchGuestWidget(this,entry.token,event,super::dispatchTouchEvent);
+            }
             int contentWidth(){return computeHorizontalScrollRange();}
             int contentHeight(){return computeVerticalScrollRange();}
             @Override protected void onSelectionChanged(int start,int end){super.onSelectionChanged(start,end);if(entry!=null)entry.selection();}

@@ -45,60 +45,41 @@ IOS2Android/
 | [Maclator](https://github.com/linuxkid473/maclator) | macOS 程序兼容运行项目。本仓库参考其 ABI 与 descriptor 元数据预计算、资源生命周期管理。 |
 | [CARParser](https://github.com/Timac/CARParser) | Apple CoreUI `.car` 资源解析工具，用于参考资源格式与字段定义。 |
 
-## 补充说明
+## 构建
 
-### 构建
+当前构建环境为 Windows，使用 Python 3.11+、JDK、Android NDK r27d、SDK Build Tools 35 和 API 35。Python 依赖列于 `pyproject.toml`；原生依赖、着色器工具、Android 包信息和签名身份通过外部 JSON 配置指定，工具链与依赖需自行准备。
 
-当前构建环境使用 Python 3.11+、Windows Android NDK r27d、SDK Build Tools 35 / API 35 和 JDK。Python 依赖在 `pyproject.toml` 中声明；原生依赖、着色器工具和签名信息通过外部 JSON 配置指定。`toolchain.shaders` 目录需提供 `glslangValidator.exe` 和 `spirv-val.exe`，用于内置 Vulkan 1.0 呈现着色器的编译与校验。工具链与依赖需自行准备。
-
-在仓库根目录运行以下命令查看用法：
+输入应包含受支持的未加密 ARM64 Mach-O。在仓库根目录运行：
 
 ```bash
-python -B -m porter --help
-python -B -m porter build --help
+python -B -m porter inspect ../local/app.ipa
+python -B -m porter build ../local/app.ipa   --workspace ../local   --config ../local/config.json   --variant dev
 ```
 
-命令包括 `inspect`、`build`、`check-core` 和 `shader`。其中 `check-core` 只编译核心运行库，不链接应用适配器，也不生成可运行 APK。dev 包启用 Android 调试，方便用 ADB 查看私有目录；release 包关闭调试。
+命令包括 `inspect`、`build`、`check-core` 和 `shader`，完整参数见 `python -B -m porter --help`。`check-core` 仅编译核心运行库。`--variant dev|release|all` 选择构建变体，dev 启用 Android 调试，release 关闭调试。
 
-应用补丁、资源替换、服务配置和着色器转换规则由外部适配器提供。IPA、工具链、配置、签名密钥、适配器和构建产物均放在仓库外。
+通用层实现平台行为；应用补丁、第三方 SDK 桥接、资源替换和专用着色器规则由外部适配器提供，通过 `--adapter ../local/adapters/app` 加载。IPA、工具链、配置、签名密钥、适配器和构建产物均放在仓库外。
 
-未提供 shader plan 的 Metal 应用默认停止构建。仅用于启动诊断的 dev 配置可显式设置 `android.host.allow_incomplete_shaders=true`，保留待转换库信息；调用这些库时仍返回转换缺失错误。该选项不适用于 release。
+未提供专用着色器规则时，构建器尝试从包内 `.metallib` 提取 AIR，转换已支持的入口并校验 SPIR-V。未知编码或不支持的指令会停止构建。用于启动诊断的 dev 配置可显式启用 `android.host.allow_incomplete_shaders`；未转换的库在调用时返回错误，release 要求完成转换。
 
-shader plan 提供每个模块的实际入口、资源绑定和反射信息。常量采样器在构建时转换为过滤、寻址和 LOD 参数，运行时不依赖特定应用的原始常量或资源目录。未知 AIR 编码会停止转换；其他转换器可直接提供采样器描述。
+资源通常直接从 APK 读取，真实文件路径按需提供。可选的 `textures` 配置支持 PVR3 PVRTC1 到 ETC2 的构建期转换，需安装对应 Python extra，并确认应用支持目标格式。
 
-在线服务优先复用原应用的通用地址与配置；iOS 专属的账号、支付、推送和第三方平台标识不能直接用于 Android。没有可复用配置时，运行库按未配置处理，返回相应失败或不可用状态；Helpshift 有有效 domain 时可使用网页后端。
+APK 输出到外部工作区的 `out/<application-id>/<CFBundleVersion>/dev|release/`，构建缓存位于 `build/`，按版本和变体隔离。外部适配器可指定 APK 文件名。应用每次进程启动重写 `Android/data/<包名>/files/crash.log`，随后追加异常和崩溃；定位问题时需使用同版符号文件。
 
-资源通常直接从已安装 APK 读取；需要真实文件路径或系统不支持共享内存时，按需处理单个文件，临时映射文件随使用结束释放。启动时清理旧版运行库留下的资源副本。着色器和驱动编译结果缓存在应用私有目录，更新后清理旧缓存，即使应用版本号没有变化。缓存不可用时会重新生成。
+## 兼容范围
 
-纹理转换是可选的构建功能，资源路径由 `textures` 配置指定。目前支持二维 PVR3 中的 PVRTC1 转 ETC2，源程序需要能够读取 ETC2；其他格式保留原文件。转换在构建时完成，无需外部适配器，也不增加运行时编解码。Python 依赖见 `pyproject.toml` 的 `textures` extra。
+运行目标为 ARM64 Android 9 及以上版本。平台服务和图形能力受系统版本、设备服务及 Vulkan 驱动影响；构建通过后仍需在目标设备验证启动、交互与绘制。
 
-已加载的外部适配器可通过可选的 `texture_options(context)` 返回有效纹理配置；返回空配置会停用转换，用于与原程序的格式支持保持一致。
+- **镜像与语言**：支持 ARM64 Mach-O、多镜像依赖、Objective-C 消息分派、反射和消息转发。加密镜像、chained fixups、运行时新镜像加载和完整 Swift 桥接尚不支持。
+- **Foundation**：覆盖容器、字符串、KVC/KVO、键控归档、日历、进度与操作队列。部分原生子类、旧式归档及并发生命周期语义仍有缺口。
+- **UIKit**：覆盖 Scene、NIB、约束布局、Traits、导航、手势、TextKit 和表格批量更新。完整跨显示坐标、Core Animation、自定义呈现及部分编辑交互仍不完整。
+- **图形**：Metal 转 Vulkan 支持图形与计算命令、资源同步、批量提交、逐场景呈现和部分 MSAA resolve。AIR 转换、非整组派发及部分深度/模板组合仍有限制。
+- **媒体与设备**：支持音频解码、像素缓冲、H.264 写入、相册及部分设备服务。实时 AudioQueue、完整混音、后台录制和部分定位能力尚未实现。
+- **网络与安全**：支持 HTTP 任务与缓存、TLS、RSA/EC、撤销策略、共享容器和钥匙串。后台恢复、完整认证与存储语义仍受宿主平台限制。
 
-APK 输出到外部工作区的 `out/<application-id>/<CFBundleVersion>/dev|release/`，默认文件名为 `application.apk`；外部适配器可在 `prepare_package` 返回的选项中用 `filename` 指定 APK 文件名。不同版本共用构建缓存时需顺序构建；并行构建应使用独立工作区。
+iOS 专属账号、支付、推送和平台标识需要对应的宿主服务。兼容范围随实现演进，具体应用版本仍需独立验证。
 
-应用每次进程启动会重写 `Android/data/<包名>/files/crash.log`，随后只追加异常和崩溃。release 正常日志关闭。原生栈无法继续读取时会注明原因；定位时需使用 APK 旁的同版符号文件。
-
-### 兼容范围
-
-运行目标为 ARM64 Android 9 及以上版本。窗口、选图和权限按系统能力选择接口；GPU 驱动、WebView、图库及定位服务仍会影响可用功能。目前没有覆盖所有系统版本和厂商 ROM 的验证。
-
-- Foundation/UIKit 的通用对象回收尚未完成；弱引用自动清零目前只覆盖运行库托管生命周期的对象。
-- 字符串格式化支持本地化数字；`stringsdict` 复数规则和对象的区域化描述仍未实现。
-- 加密镜像、chained fixups、导出重转发与 resolver 尚不支持。依赖收集限于原 IPA 中可解析的 ARM64 镜像；运行时加载新镜像及跨镜像 TLS 导出尚未实现。
-- Swift 系统库不会自动补充；动态类迁移、Swift 对象与宿主 Foundation 对象的完整桥接、Core Data 持久化仍未实现。
-- CoreUI 的完整 trait 选择尚未实现；无法唯一解析的 atlas 或默认图像变体保持不可用，原始 catalog 保留。
-- Scene 生命周期、复杂 NIB、Auto Layout、通用滚动和文本编辑仍有兼容缺口。
-- 导航与模态尚缺完整原生转场、Popover 箭头、自定义呈现控制器和复杂多窗口行为。
-- 完整 CoreAnimation、三维图层合成和层组排序尚未实现；富文本绘图上下文及部分文字排版选项仍不支持。图案颜色尚不能用作文字前景、图层边框或阴影。
-- 表格尚缺约束驱动的自动行高、NIB 单元格、编辑/移动、插删动画和完整分组样式；离屏行几何可能使用估计高度。
-- 网页支持基本加载和交互，多窗口、下载及部分导航和脚本接口仍未实现。
-- 照片接口尚缺相机、裁剪、视频、iCloud 版本、图库变更观察及完整查询条件；iOS 旧图库标识不能直接对应 Android 文件。
-- Metal → Vulkan 支持图形和计算命令、动态 viewport/scissor、颜色 MSAA resolve，以及设备支持的深度/模板 resolve。shader 能力和线程组信息在构建时记录，运行时校验设备支持。多 viewport、非整组线程派发、部分 resolve 过滤与独立深度/模板目标仍未支持；MSL/AIR 转换仅覆盖已有路径。
-- 音频格式支持仍有限，实时 AudioQueue 播放尚未实现。Android 公开信息无法完整识别其他应用的音频归属与混音状态，次要音频静音提示仍为近似实现。
-- 通知的完整日历/位置触发、分类动作与附件，Bonjour 浏览/解析，以及手势失败依赖与完整仲裁尚未实现。
-- 后台定位、区域监控、航向和部分定位授权接口尚未实现；地理编码依赖设备上的 Android 服务。
-
-### 许可与署名
+## 许可与署名
 
 本项目采用 [PolyForm Noncommercial 1.0.0](LICENSE) 许可。
 
@@ -106,7 +87,7 @@ APK 输出到外部工作区的 `out/<application-id>/<CFBundleVersion>/dev|rele
 
 原始仓库：[ThatSkyOldServer/IOS2Android](https://github.com/ThatSkyOldServer/IOS2Android)。引用本项目代码时，须注明原作者或原始仓库。
 
-### 分发规则
+## 分发规则
 
 - 允许出于非商业目的复制、修改和分发本项目，包括源码、编译产物及修改版本。
 - 每次分发必须提供 `LICENSE` 许可文本或其官方链接，并保留 [NOTICE](NOTICE) 中所有以 `Required Notice:` 开头的署名行，包括作者和原始仓库地址。

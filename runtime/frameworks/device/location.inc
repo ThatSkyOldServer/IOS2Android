@@ -20,13 +20,13 @@ static struct LocationManagerState *location_managers;
 static struct GeocoderState *geocoders;
 static pthread_mutex_t location_states_mutex=PTHREAD_MUTEX_INITIALIZER;
 static jmethodID location_host_method(JNIEnv *env,const char *name,const char *signature){
-    jclass cls=(*env)->GetObjectClass(env,activity);jmethodID method=(*env)->GetMethodID(env,cls,name,signature);(*env)->DeleteLocalRef(env,cls);return method;
+    jclass cls=host_class_local(env);jmethodID method=(*env)->GetMethodID(env,cls,name,signature);(*env)->DeleteLocalRef(env,cls);return method;
 }
 static Word location_authorization(void) {
-    JNIEnv *env=attached_environment("CLLocationManager authorization");static jmethodID query;if(!query)query=location_host_method(env,"locationAuthorization","()I");return (Word)(*env)->CallIntMethod(env,activity,query);
+    JNIEnv *env=attached_environment("CLLocationManager authorization");static jmethodID query;if(!query)query=location_host_method(env,"locationAuthorization","()I");return (Word)host_call_int(env,query);
 }
 static Word location_enabled(void) {
-    JNIEnv *env=attached_environment("CLLocationManager availability");static jmethodID query;if(!query)query=location_host_method(env,"locationEnabled","()Z");return (*env)->CallBooleanMethod(env,activity,query);
+    JNIEnv *env=attached_environment("CLLocationManager availability");static jmethodID query;if(!query)query=location_host_method(env,"locationEnabled","()Z");return host_call_boolean(env,query);
 }
 static Word location_initialize_full(Word object,const char *selector,struct GuestPoint coordinate,double altitude,double horizontal,double vertical,double course,double course_accuracy,double speed,double speed_accuracy,Word timestamp){
     struct LocationValue *value=(void *)object;
@@ -45,7 +45,7 @@ static double location_measurement(struct LocationValue *object,const char *sele
 static Word location_reference(struct LocationValue *object,const char *selector){return !strcmp(selector,"timestamp") ? object->timestamp : object->source;}
 static double location_distance(struct LocationValue *object,const char *selector,struct LocationValue *other){
     if(!other)return 0;JNIEnv *env=attached_environment(selector);static jmethodID measure;if(!measure)measure=location_host_method(env,"locationDistance","(DDDD)D");
-    return (*env)->CallDoubleMethod(env,activity,measure,object->coordinate.x,object->coordinate.y,other->coordinate.x,other->coordinate.y);
+    return host_call_double(env,measure,object->coordinate.x,object->coordinate.y,other->coordinate.x,other->coordinate.y);
 }
 static Word location_from_packet(const double values[11]){
     Word object=host_allocate(external_class("_OBJC_CLASS_$_CLLocation"));struct HostObject *date=(void *)new_date(external_class("_OBJC_CLASS_$_NSDate"));memcpy(date->content,values,sizeof(double));
@@ -89,12 +89,12 @@ static void location_enqueue(struct LocationManagerState *state,unsigned kind,un
 }
 static void location_stop(Word object,const char *selector){
     struct LocationManagerState *state=location_manager_state(object);__atomic_store_n(&state->active,0,__ATOMIC_RELEASE);__atomic_add_fetch(&state->generation,1,__ATOMIC_ACQ_REL);
-    JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=location_host_method(env,"stopLocation","(J)V");(*env)->CallVoidMethod(env,activity,method,(jlong)object);
+    JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=location_host_method(env,"stopLocation","(J)V");host_call_void(env,method,(jlong)object);
 }
 static void location_start(Word object,const char *selector){
     struct LocationManagerState *state=location_manager_state(object);unsigned once=!strcmp(selector,"requestLocation");if(!once && __atomic_load_n(&state->active,__ATOMIC_ACQUIRE) && !state->once)return;
     state->once=once;unsigned generation=__atomic_add_fetch(&state->generation,1,__ATOMIC_ACQ_REL);__atomic_store_n(&state->active,1,__ATOMIC_RELEASE);
-    JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=location_host_method(env,"startLocation","(JIDDZ)V");(*env)->CallVoidMethod(env,activity,method,(jlong)object,(jint)generation,state->accuracy,state->distance,(jboolean)once);
+    JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=location_host_method(env,"startLocation","(JIDDZ)V");host_call_void(env,method,(jlong)object,(jint)generation,state->accuracy,state->distance,(jboolean)once);
 }
 static double location_manager_measurement(Word object,const char *selector){struct LocationManagerState *state=location_manager_state(object);return !strcmp(selector,"desiredAccuracy") ? state->accuracy : state->distance;}
 static void location_manager_set_measurement(Word object,const char *selector,double value){
@@ -103,10 +103,10 @@ static void location_manager_set_measurement(Word object,const char *selector,do
 }
 static Word location_current(Word object,const char *selector){
     struct LocationManagerState *state=location_manager_state(object);Word known=__atomic_load_n(&state->location,__ATOMIC_ACQUIRE);if(known)return known;
-    JNIEnv *env=attached_environment(selector);static jmethodID query;if(!query)query=location_host_method(env,"lastLocation","()[D");jdoubleArray packet=(*env)->CallObjectMethod(env,activity,query);if(!packet)return 0;
+    JNIEnv *env=attached_environment(selector);static jmethodID query;if(!query)query=location_host_method(env,"lastLocation","()[D");jdoubleArray packet=host_call_object(env,query);if(!packet)return 0;
     double values[11];Word result=0;if((*env)->GetArrayLength(env,packet)==COUNT(values)){(*env)->GetDoubleArrayRegion(env,packet,0,COUNT(values),values);result=location_from_packet(values);__atomic_store_n(&state->location,result,__ATOMIC_RELEASE);}(*env)->DeleteLocalRef(env,packet);return result;
 }
-static void location_request_authorization(Word object,const char *selector){location_manager_state(object);JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=location_host_method(env,"requestLocationAuthorization","(J)V");(*env)->CallVoidMethod(env,activity,method,(jlong)object);}
+static void location_request_authorization(Word object,const char *selector){location_manager_state(object);JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=location_host_method(env,"requestLocationAuthorization","(J)V");host_call_void(env,method,(jlong)object);}
 JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_deliverLocation)(JNIEnv *env,jobject instance,jlong token,jint generation,jdoubleArray packet,jint code,jstring message){
     may_unwind=1;int failed=setjmp(boundary);
     if(!failed){struct LocationManagerState *state=location_manager_state((Word)token);if(__atomic_load_n(&state->active,__ATOMIC_ACQUIRE) && __atomic_load_n(&state->generation,__ATOMIC_ACQUIRE)==(unsigned)generation){
@@ -127,7 +127,7 @@ static void geocode_fail(Word block,int code,const char *message){if(!block)retu
 static Word geocoder_active(Word object,const char *selector){struct GeocoderState *state=geocoder_state(object);pthread_mutex_lock(&state->mutex);Word active=state->block!=0;pthread_mutex_unlock(&state->mutex);return active;}
 static void geocoder_cancel(Word object,const char *selector){
     struct GeocoderState *state=geocoder_state(object);pthread_mutex_lock(&state->mutex);Word block=state->block;state->block=0;++state->generation;pthread_mutex_unlock(&state->mutex);if(!block)return;
-    JNIEnv *env=attached_environment(selector);static jmethodID cancel;if(!cancel)cancel=location_host_method(env,"cancelGeocode","(J)V");(*env)->CallVoidMethod(env,activity,cancel,(jlong)object);geocode_fail(block,10,"The geocoding request was cancelled.");_Block_release((void *)block);
+    JNIEnv *env=attached_environment(selector);static jmethodID cancel;if(!cancel)cancel=location_host_method(env,"cancelGeocode","(J)V");host_call_void(env,cancel,(jlong)object);geocode_fail(block,10,"The geocoding request was cancelled.");_Block_release((void *)block);
 }
 static void geocoder_submit(Word object,const char *selector,Word query,struct LocationValue *position,Word region,Word locale,Word completion){
     if(!completion)return;if(!query && !position){geocode_fail(completion,8,"A location or address is required.");return;}
@@ -139,7 +139,7 @@ static void geocoder_submit(Word object,const char *selector,Word query,struct L
         struct GuestPoint point=((struct GuestPoint (*)(Word,const char *))center)(region,"center");double meters=((double (*)(Word,const char *))radius)(region,"radius");double latitude=meters/111320.0,longitude=latitude/fmax(0.000001,fabs(cos(point.x*M_PI/180.0)));
         double limits[]={fmax(-90,point.x-latitude),fmax(-180,point.y-longitude),fmin(90,point.x+latitude),fmin(180,point.y+longitude)};bounds=(*env)->NewDoubleArray(env,4);(*env)->SetDoubleArrayRegion(env,bounds,0,4,limits);
     }else{pthread_mutex_lock(&state->mutex);Word block=state->block;state->block=0;pthread_mutex_unlock(&state->mutex);geocode_fail(block,8,"The geocoding region has no supported geographic bounds.");_Block_release((void *)block);if(address)(*env)->DeleteLocalRef(env,address);if(language)(*env)->DeleteLocalRef(env,language);return;}}
-    (*env)->CallVoidMethod(env,activity,request,(jlong)object,(jint)generation,address,position ? position->coordinate.x : 0,position ? position->coordinate.y : 0,bounds,language);
+    host_call_void(env,request,(jlong)object,(jint)generation,address,position ? position->coordinate.x : 0,position ? position->coordinate.y : 0,bounds,language);
     if(address)(*env)->DeleteLocalRef(env,address);if(language)(*env)->DeleteLocalRef(env,language);if(bounds)(*env)->DeleteLocalRef(env,bounds);
 }
 static void geocoder_reverse(Word object,const char *selector,struct LocationValue *position,Word completion){geocoder_submit(object,selector,0,position,0,0,completion);}

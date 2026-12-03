@@ -1,8 +1,4 @@
-"""Relocate Mach-O DWARF CIE/FDE pointer fields into ELF .eh_frame.
-
-The compiler's CFA program is retained byte for byte. Pointer encodings,
-personality indirection, ranges and LSDA references retain their native shape.
-"""
+"""Relocate CIE/FDE pointers while preserving CFA programs and LSDA references."""
 import struct
 
 

@@ -38,8 +38,7 @@ JNIEXPORT void JNICALL HOST_JNI(HostActivity_sampleCpu)(JNIEnv *env,jobject obje
     __atomic_store_n(&cpu_sampling_active,0,__ATOMIC_RELEASE);
     unsigned observed=__atomic_load_n(&cpu_sample_count,__ATOMIC_ACQUIRE);
     unsigned count=observed>COUNT(cpu_samples) ? COUNT(cpu_samples) : observed;
-    /* Every stored sample can have a distinct PC/LR/thread. A 256-entry table
-     * silently discarded later addresses and biased the reported hotspots. */
+    /* Size the aggregation table for all captured PC/LR/thread combinations. */
     struct CpuSampleBucket { Word pc,lr; int tid; unsigned count; };
     struct CpuSampleBucket *buckets=calloc(count ? count : 1,sizeof(*buckets));
     if (!buckets) { LOG("[DIAG-cpu] Cannot allocate sample summary"); return; }

@@ -1,5 +1,5 @@
 struct TableState;
-struct TableRegistration { Word identifier,cls;struct TableRegistration *next; };
+struct TableRegistration { Word identifier,cls,nib;struct TableRegistration *next; };
 struct TableCellState {
     Word object,identifier,content,label,detail,image,accessory,background,selected_background;
     long style,selection_style,accessory_type,indentation;
@@ -18,7 +18,8 @@ struct TableSection {
 struct TableRow {
     Word object;
     long position,section,index;
-    unsigned visible,displayed,queued,cell,kind;
+    long reserved_section,reserved_index;
+    unsigned visible,displayed,queued,cell,kind,reserved;
     struct TableRow *next;
 };
 struct TableHeight { long position;double delta,prefix; };
@@ -27,7 +28,9 @@ struct TableState {
     long style,separator_style,section_count,total;
     double row_height,estimated_height,header_height,footer_height,base_height;
     struct GuestInsets separator;
-    unsigned selection,multiple,readable,dirty,updates,generation,synced,closed,epoch,cached,dragging,decelerating,animated,refreshing,binding;
+    unsigned selection,multiple,readable,dirty,updates,generation,synced,closed,epoch,cached,dragging,decelerating,animated,refreshing,binding,editing;
+    Word update_operations;
+    struct TableCompletion *update_completions;
     Word synced_owner;
     Method source_methods[5],delegate_methods[19];
     struct TableSection *sections;
@@ -35,7 +38,7 @@ struct TableState {
     struct TableHeight *heights;
     struct TableRegistration *registrations;
     size_t height_count,height_capacity;
-    float metrics[18];int options[14];
+    float metrics[18];int options[15];
 };
 static void table_recycle(struct TableState *,Word);
 static void table_row_display(struct TableState *,struct TableRow *,unsigned);
@@ -67,8 +70,8 @@ static long table_path_component(Word path,unsigned component,const char *select
 static double table_default_height(struct TableState *table) { return table->row_height>0 ? table->row_height : table->estimated_height>0 ? table->estimated_height : 44; }
 static void table_command(struct TableState *table,int action,int position,float offset,int animated,int mode) {
     if(table->closed)return;JNIEnv *env=attached_environment("Table command");static jmethodID method;
-    if(!method){jclass cls=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,cls,"commandGuestTable","(JIIFZI)V");(*env)->DeleteLocalRef(env,cls);}
-    (*env)->CallVoidMethod(env,activity,method,(jlong)table->object,action,position,offset,(jboolean)animated,mode);
+    if(!method){jclass cls=host_class_local(env);method=(*env)->GetMethodID(env,cls,"commandGuestTable","(JIIFZI)V");(*env)->DeleteLocalRef(env,cls);}
+    host_call_void(env,method,(jlong)table->object,action,position,offset,(jboolean)animated,mode);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android table command failed","UITableView");}
 }
 static void table_free_sections(struct TableState *table) {
@@ -136,9 +139,9 @@ static void table_cell_layout(Word,const char *);
 static void table_cell_appearance(struct TableCellState *cell) {
     if(!cell->table || !view_state(cell->object)->host_container)return;
     JNIEnv *env=attached_environment("Table cell appearance");static jmethodID method;
-    if(!method){jclass cls=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,cls,"syncGuestTableRow","(JJ[F[I)V");(*env)->DeleteLocalRef(env,cls);}
+    if(!method){jclass cls=host_class_local(env);method=(*env)->GetMethodID(env,cls,"syncGuestTableRow","(JJ[F[I)V");(*env)->DeleteLocalRef(env,cls);}
     float metrics[]={(float)(cell->separator.left*screen_scale()),(float)(cell->separator.right*screen_scale())};int options[]={cell->accessory ? 0 : (int)cell->accessory_type,(int)cell->selection_style,cell->selected,cell->separator_set};
-    jfloatArray m=(*env)->NewFloatArray(env,COUNT(metrics));jintArray o=(*env)->NewIntArray(env,COUNT(options));(*env)->SetFloatArrayRegion(env,m,0,COUNT(metrics),metrics);(*env)->SetIntArrayRegion(env,o,0,COUNT(options),options);(*env)->CallVoidMethod(env,activity,method,(jlong)cell->table->object,(jlong)cell->object,m,o);(*env)->DeleteLocalRef(env,m);(*env)->DeleteLocalRef(env,o);
+    jfloatArray m=(*env)->NewFloatArray(env,COUNT(metrics));jintArray o=(*env)->NewIntArray(env,COUNT(options));(*env)->SetFloatArrayRegion(env,m,0,COUNT(metrics),metrics);(*env)->SetIntArrayRegion(env,o,0,COUNT(options),options);host_call_void(env,method,(jlong)cell->table->object,(jlong)cell->object,m,o);(*env)->DeleteLocalRef(env,m);(*env)->DeleteLocalRef(env,o);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android table cell appearance failed","UITableViewCell");}
 }
 static void table_cell_set_selection(Word object,const char *selector,Word value,Word animated) {
@@ -203,14 +206,34 @@ static void table_recycle(struct TableState *table,Word object) {
     table_callbacks(table);row->visible=0;row->queued=row->cell && table_cell_state(object)->identifier!=0;
     table_row_display(table,row,0);
     view_remove(object);
-    if(!row->queued){struct TableRow **link=&table->rows;while(*link && *link!=row)link=&(*link)->next;if(*link)*link=row->next;if(row->cell)table_cell_state(object)->table=NULL;metal_object_release(object);free(row);}
+    if(!row->queued && !row->reserved){struct TableRow **link=&table->rows;while(*link && *link!=row)link=&(*link)->next;if(*link)*link=row->next;if(row->cell)table_cell_state(object)->table=NULL;metal_object_release(object);free(row);}
+}
+static void table_release_reservations(struct TableState *table) {
+    struct TableRow **slot=&table->rows;
+    while(*slot){
+        struct TableRow *row=*slot;
+        if(row->reserved){
+            row->reserved=0;
+            if(!row->visible && !row->queued){
+                *slot=row->next;table_cell_state(row->object)->table=NULL;
+                metal_object_release(row->object);free(row);continue;
+            }
+        }
+        slot=&row->next;
+    }
 }
 static Word table_new_registered(struct TableState *table,const char *selector,Word identifier) {
-    for(struct TableRegistration *entry=table->registrations;entry;entry=entry->next)if((long)string_compare(entry->identifier,"compare:",identifier)==0){Word result=host_allocate(entry->cls);Method method=find_implementation(result,"initWithStyle:reuseIdentifier:");if(!method)stop("Missing registered cell initializer",selector);return method(result,"initWithStyle:reuseIdentifier:",0,identifier,0,0);}return 0;
+    for(struct TableRegistration *entry=table->registrations;entry;entry=entry->next)if((long)string_compare(entry->identifier,"compare:",identifier)==0){
+        if(entry->nib){Method instantiate=find_implementation(entry->nib,"instantiateWithOwner:options:");Word objects=instantiate ? instantiate(entry->nib,"instantiateWithOwner:options:",0,0,0,0) : 0;struct ArrayView array=array_view(objects,selector);Word cell=0;
+            for(size_t i=0;i<array.count;++i){Word value=array_view_at(&array,i,selector);if(class_inherits(read_word(value),external_class("_OBJC_CLASS_$_UITableViewCell"))){if(cell)stop("Registered nib has multiple cells",selector);cell=value;}}
+            if(!cell)stop("Registered nib has no table cell",selector);store_strong(&table_cell_state(cell)->identifier,identifier);metal_object_retain(cell);metal_object_release(objects);return metal_object_autorelease(cell);}
+        Word result=(in_image(entry->cls) || dynamic_class(entry->cls)) ? guest_object(entry->cls) : host_allocate(entry->cls);Method method=find_implementation(result,"initWithStyle:reuseIdentifier:");if(!method)stop("Missing registered cell initializer",selector);return method(result,"initWithStyle:reuseIdentifier:",0,identifier,0,0);
+    }
+    return 0;
 }
 static Word table_dequeue(Word object,const char *selector,Word identifier) {
     if(!identifier)stop("A table reuse identifier is required",selector);struct TableState *table=table_state(object);
-    for(struct TableRow *row=table->rows;row;row=row->next)if(row->queued && row->cell){struct TableCellState *cell=table_cell_state(row->object);if(cell->identifier && (long)string_compare(cell->identifier,"compare:",identifier)==0){row->queued=0;unsigned epoch=__atomic_load_n(&method_cache_epoch,__ATOMIC_ACQUIRE);if(!cell->cached || cell->epoch!=epoch){cell->prepare=find_implementation(row->object,"prepareForReuse");cell->layout=find_implementation(row->object,"layoutSubviews");cell->cached=1;cell->epoch=epoch;}if(cell->prepare)cell->prepare(row->object,"prepareForReuse",0,0,0,0);return row->object;}}
+    for(struct TableRow *row=table->rows;row;row=row->next)if(row->queued && row->cell && !row->reserved){struct TableCellState *cell=table_cell_state(row->object);if(cell->identifier && (long)string_compare(cell->identifier,"compare:",identifier)==0){row->queued=0;unsigned epoch=__atomic_load_n(&method_cache_epoch,__ATOMIC_ACQUIRE);if(!cell->cached || cell->epoch!=epoch){cell->prepare=find_implementation(row->object,"prepareForReuse");cell->layout=find_implementation(row->object,"layoutSubviews");cell->cached=1;cell->epoch=epoch;}if(cell->prepare)cell->prepare(row->object,"prepareForReuse",0,0,0,0);return row->object;}}
     return table_new_registered(table,selector,identifier);
 }
 static struct TableRegistration **table_registrations(struct TableState *table) { return &table->registrations; }
@@ -218,7 +241,12 @@ static void table_register(Word object,const char *selector,Word cls,Word identi
     if(!identifier || (cls && !class_inherits(cls,external_class("_OBJC_CLASS_$_UITableViewCell"))))stop("Invalid table cell registration",selector);struct TableRegistration **link=table_registrations(table_state(object));
     while(*link && (long)string_compare((*link)->identifier,"compare:",identifier)!=0)link=&(*link)->next;
     if(!*link && cls){*link=calloc(1,sizeof(**link));if(!*link)stop("Allocation failed",selector);(*link)->identifier=text_copy(identifier,"copy");}
-    if(*link){if(cls)(*link)->cls=cls;else{struct TableRegistration *entry=*link;*link=entry->next;metal_object_release(entry->identifier);free(entry);}}
+    if(*link){metal_object_release((*link)->nib);(*link)->nib=0;if(cls)(*link)->cls=cls;else{struct TableRegistration *entry=*link;*link=entry->next;metal_object_release(entry->identifier);free(entry);}}
+}
+static void table_register_nib(Word object,const char *selector,Word nib,Word identifier) {
+    if(nib && !class_inherits(read_word(nib),external_class("_OBJC_CLASS_$_UINib")))stop("Invalid registered nib",selector);
+    table_register(object,selector,nib ? external_class("_OBJC_CLASS_$_UITableViewCell") : 0,identifier);
+    if(nib)for(struct TableRegistration *entry=table_state(object)->registrations;entry;entry=entry->next)if(same_objects(entry->identifier,identifier)){entry->nib=metal_object_retain(nib);break;}
 }
 static Word table_dequeue_path(Word object,const char *selector,Word identifier,Word path) {
     struct TableState *table=table_state(object);table_position_for_path(table,path,selector);Word cell=table_dequeue(object,selector,identifier);if(cell)return cell;
@@ -232,9 +260,21 @@ static Word table_section_view(struct TableState *table,struct TablePosition pos
 }
 static Word table_bind(struct TableState *table,long index,Word previous,double width,double *height,unsigned *kind) {
     if(previous)table_recycle(table,previous);table_refresh(table);table_callbacks(table);struct TablePosition position=table_position(table,index);Word object;table->binding=1;
-    if(!position.kind){if(!table->source_methods[2])stop("Missing table data source method",table_source_callbacks[2]);Word path=table_path(position.section,position.row);object=table->source_methods[2](table->source,table_source_callbacks[2],table->object,path,0,0);if(!object || !class_inherits(read_word(object),external_class("_OBJC_CLASS_$_UITableViewCell")))stop("Table data source returned an invalid cell",table_source_callbacks[2]);
+    if(!position.kind){if(!table->source_methods[2])stop("Missing table data source method",table_source_callbacks[2]);Word path=table_path(position.section,position.row);
+        object=0;
+        for(struct TableRow *row=table->rows;row;row=row->next){
+            if(row->reserved && row->reserved_section==position.section && row->reserved_index==position.row){
+                row->reserved=0;row->queued=0;object=row->object;break;
+            }
+        }
+        if(!object)object=table->source_methods[2](table->source,table_source_callbacks[2],table->object,path,0,0);
+        if(!object || !class_inherits(read_word(object),external_class("_OBJC_CLASS_$_UITableViewCell")))stop("Table data source returned an invalid cell",table_source_callbacks[2]);
         position.height=table->row_height;if(table->delegate_methods[0])position.height=((double (*)(Word,const char *,Word,Word))table->delegate_methods[0])(table->delegate,table_delegate_callbacks[0],table->object,path);
-        if(position.height==-1){Method size=find_implementation(object,"sizeThatFits:");if(!size || size==(Method)view_size_that_fits)stop("Self-sizing table rows require a sizing implementation","sizeThatFits:");struct GuestSize measured=((struct GuestSize (*)(Word,const char *,struct GuestSize))size)(object,"sizeThatFits:",(struct GuestSize){width,INFINITY});position.height=measured.height;}
+        if(position.height==-1){Method size=find_implementation(object,"sizeThatFits:");struct GuestSize measured;
+            if(size && size!=(Method)view_size_that_fits)measured=((struct GuestSize (*)(Word,const char *,struct GuestSize))size)(object,"sizeThatFits:",(struct GuestSize){width,INFINITY});
+            else{Word content=table_cell_content(object,"Automatic row height");table_cell_frame(object,(struct GuestRect){0,0,width,table_default_height(table)});table_cell_layout(object,"layoutSubviews");measured=view_fitting_size(content,"Automatic row height",(struct GuestSize){width,0},1000,50);}
+            position.height=measured.height;
+            if(position.height<=0){struct TableCellState *cell=table_cell_state(object);double content=0;Word labels[]={cell->label,cell->detail};for(unsigned i=0;i<COUNT(labels);++i)if(labels[i]){struct GuestSize text=label_size(labels[i],"Automatic row height",(struct GuestSize){fmax(0,width-32),INFINITY});content=cell->style==3 ? content+text.height : fmax(content,text.height);}position.height=fmax(table_default_height(table),content+16);}}
         table_cell_state(object)->table=table;table_cell_set_selection(object,"setSelected:",table_selected(table,position.section,position.row),0);
     }else object=table_section_view(table,position);
     if(!object || !class_inherits(read_word(object),external_class("_OBJC_CLASS_$_UIView")))stop("Invalid table supplementary view","UITableView");
@@ -251,22 +291,34 @@ static void table_row_display(struct TableState *table,struct TableRow *row,unsi
     if(row->cell){unsigned callback=displayed ? 5 : 6;if(table->delegate_methods[callback])table->delegate_methods[callback](table->delegate,table_delegate_callbacks[callback],table->object,row->object,table_path(row->section,row->index),0);}
     else if(displayed && (row->kind==1 || row->kind==2)){unsigned callback=row->kind==1 ? 17 : 18;if(table->delegate_methods[callback])table->delegate_methods[callback](table->delegate,table_delegate_callbacks[callback],table->object,row->object,(Word)row->section,0);}
 }
-static void ui_table_sync(Word object) {
-    struct ViewState *view=view_state(object);struct TableState *table=view->table;if(!table || table->closed || table->refreshing || table->binding)return;float metrics[18]={0};int options[14]={0};Word owner=view_host_geometry(object,metrics,options);
+static void ui_table_sync_in_scene(Word object) {
+    struct ViewState *view=view_state(object);struct TableState *table=view->table;if(!table || table->closed || table->refreshing || table->binding)return;float metrics[18]={0};int options[15]={0};Word owner=view_host_geometry(object,metrics,options);
     if(options[1])table_refresh(table);struct ScrollState *scroll=scroll_state(object);double scale=screen_scale();metrics[11]=scale;metrics[12]=scroll->insets.top*scale;metrics[13]=scroll->insets.left*scale;metrics[14]=scroll->insets.bottom*scale;metrics[15]=scroll->insets.right*scale;metrics[16]=table->separator.left*scale;metrics[17]=table->separator.right*scale;
-    options[3]=(int)label_argb(view->background,0);options[4]=(int)table->total;options[5]=(int)label_argb(table->separator_color,0xffc6c6c8);options[6]=table->separator_style;options[7]=table->selection;options[8]=table->multiple;options[9]=table->generation;options[10]=table->style;options[11]=scroll->enabled;options[12]=scroll->vertical;options[13]=scroll->horizontal;
+    options[3]=(int)label_argb(view->background,0);options[4]=(int)table->total;options[5]=(int)label_argb(table->separator_color,0xffc6c6c8);options[6]=table->separator_style;options[7]=table->selection;options[8]=table->multiple;options[9]=table->generation;options[10]=table->style;options[11]=scroll->enabled;options[12]=scroll->vertical;options[13]=scroll->horizontal;options[14]=table->editing;
     if(table->background){struct ViewState *background=view_state(table->background);background->host_container=table->background;background->parent=object;table_cell_frame(table->background,(struct GuestRect){0,0,view->bounds.width,view->bounds.height});}
     if(table->synced && table->synced_owner==owner && !memcmp(table->metrics,metrics,sizeof(metrics)) && !memcmp(table->options,options,sizeof(options)))return;
-    if(!options[1] && !table->synced)return;JNIEnv *env=attached_environment("Table geometry");static jmethodID method;if(!method){jclass cls=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,cls,"syncGuestTable","(JJJ[F[I)V");(*env)->DeleteLocalRef(env,cls);}
-    jfloatArray m=(*env)->NewFloatArray(env,COUNT(metrics));jintArray o=(*env)->NewIntArray(env,COUNT(options));(*env)->SetFloatArrayRegion(env,m,0,COUNT(metrics),metrics);(*env)->SetIntArrayRegion(env,o,0,COUNT(options),options);(*env)->CallVoidMethod(env,activity,method,(jlong)object,(jlong)owner,(jlong)table->background,m,o);(*env)->DeleteLocalRef(env,m);(*env)->DeleteLocalRef(env,o);
+    if(!options[1] && !table->synced)return;JNIEnv *env=attached_environment("Table geometry");static jmethodID method;if(!method){jclass cls=host_class_local(env);method=(*env)->GetMethodID(env,cls,"syncGuestTable","(JJJ[F[I)V");(*env)->DeleteLocalRef(env,cls);}
+    jfloatArray m=(*env)->NewFloatArray(env,COUNT(metrics));jintArray o=(*env)->NewIntArray(env,COUNT(options));(*env)->SetFloatArrayRegion(env,m,0,COUNT(metrics),metrics);(*env)->SetIntArrayRegion(env,o,0,COUNT(options),options);host_call_void(env,method,(jlong)object,(jlong)owner,(jlong)table->background,m,o);(*env)->DeleteLocalRef(env,m);(*env)->DeleteLocalRef(env,o);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android table geometry failed","UITableView");}table->synced=1;table->synced_owner=owner;memcpy(table->metrics,metrics,sizeof(metrics));memcpy(table->options,options,sizeof(options));
     if(table->background)view_sync_subtree(table->background);
 }
-static void table_invalidate(struct TableState *table) { table->dirty=1;if(!table->updates)ui_table_sync(table->object); }
+static void ui_table_sync(Word object) {
+    if(!view_state(object)->table)return;
+    Word host=scene_host_for_receiver(object);
+    if(!host || host==callback_scene_host){ui_table_sync_in_scene(object);return;}
+    struct SceneScope scope=scene_scope_enter(host);
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary,.unwind_cleanup=(void (*)(void *))scene_scope_leave,.unwind_state=&scope};
+    active_guest_call_boundary=&call;
+    int failed=setjmp(call.environment);
+    if(!failed)ui_table_sync_in_scene(object);
+    active_guest_call_boundary=call.previous;scene_scope_leave(&scope);
+    if(failed)propagate_guest_failure();
+}
+static void table_invalidate(struct TableState *table) { table_release_reservations(table);table->dirty=1;if(!table->updates)ui_table_sync(table->object); }
 static Word table_init(Word object,const char *selector,struct GuestRect frame,long style) { if(style<0 || style>2)stop("Invalid table style",selector);table_state(object)->style=style;view_init_frame(object,selector,frame);ui_table_sync(object);return object; }
 static Word table_init_frame(Word object,const char *selector,struct GuestRect frame) { return table_init(object,selector,frame,0); }
 static Word table_init_plain(Word object,const char *selector) { return table_init(object,selector,(struct GuestRect){0},0); }
-static void table_reload(Word object,const char *selector) { struct TableState *table=table_state(object);table->cached=0;struct Sequence *selected=(void *)table->selected;selected->count=0;++selected->mutation;table_invalidate(table); }
+static void table_reload(Word object,const char *selector) { struct TableState *table=table_state(object);table->cached=0;struct Sequence *selected=(void *)table->selected;sequence_clear(selected);table_invalidate(table); }
 static Word table_sections(Word object,const char *selector) { struct TableState *table=table_state(object);table_refresh(table);return table->section_count; }
 static Word table_number_rows(Word object,const char *selector,long section) { struct TableState *table=table_state(object);table_refresh(table);if(section<0 || section>=table->section_count)stop("Table section out of range",selector);return table->sections[section].rows; }
 static Word table_property(Word object,const char *selector) {
@@ -294,8 +346,8 @@ static Word table_path_for_cell(Word object,const char *selector,Word cell) { st
 static Word table_selected_paths(Word object,const char *selector) { struct TableState *table=table_state(object);struct Sequence *paths=(void *)table->selected;return !strcmp(selector,"indexPathForSelectedRow") ? paths->count ? paths->items[0] : 0 : paths->count ? sequence_copy(paths,"copy") : 0; }
 static void table_apply_selection(struct TableState *table) { for(struct TableRow *row=table->rows;row;row=row->next)if(row->visible && row->cell){struct TablePosition position=table_position(table,row->position);table_cell_set_selection(row->object,"setSelected:",table_selected(table,position.section,position.row),0);} }
 static void table_select(Word object,const char *selector,Word path,Word animated,long scroll_position) {
-    if(scroll_position<0 || scroll_position>3)stop("Invalid table scroll position",selector);struct TableState *table=table_state(object);struct Sequence *paths=(void *)table->selected;if(!path){paths->count=0;++paths->mutation;table_apply_selection(table);return;}long position=table_position_for_path(table,path,selector);long section=table_path_component(path,0,selector),row=table_path_component(path,1,selector);
-    if(!table->multiple){paths->count=0;++paths->mutation;}if(!table_selected(table,section,row))sequence_add(paths,selector,table_path(section,row));table_apply_selection(table);if(scroll_position)table_command(table,1,(int)position,0,animated,(int)scroll_position);
+    if(scroll_position<0 || scroll_position>3)stop("Invalid table scroll position",selector);struct TableState *table=table_state(object);struct Sequence *paths=(void *)table->selected;if(!path){sequence_clear(paths);table_apply_selection(table);return;}long position=table_position_for_path(table,path,selector);long section=table_path_component(path,0,selector),row=table_path_component(path,1,selector);
+    if(!table->multiple){sequence_clear(paths);}if(!table_selected(table,section,row))sequence_add(paths,selector,table_path(section,row));table_apply_selection(table);if(scroll_position)table_command(table,1,(int)position,0,animated,(int)scroll_position);
 }
 static void table_deselect(Word object,const char *selector,Word path,Word animated) { if(!path)return;struct TableState *table=table_state(object);long section=table_path_component(path,0,selector),row=table_path_component(path,1,selector);struct Sequence *paths=(void *)table->selected;for(size_t i=0;i<paths->count;++i)if(table_path_component(paths->items[i],0,selector)==section && table_path_component(paths->items[i],1,selector)==row){sequence_remove(paths,selector,paths->items[i]);break;}table_apply_selection(table); }
 static void table_scroll_row(Word object,const char *selector,Word path,long position,Word animated) { if(position<0 || position>3)stop("Invalid table scroll position",selector);struct TableState *table=table_state(object);table_command(table,1,(int)table_position_for_path(table,path,selector),0,animated,(int)position);table->animated=animated!=0; }
@@ -308,28 +360,48 @@ static void ui_table_scroll(Word object,unsigned animated) {
     long index=low ? low-1 : 0;if(!table->total)return;struct TablePosition position=table_position(table,index);table_command(table,2,(int)index,(float)((position.origin-scroll->offset.y)*screen_scale()),animated,0);table->animated=animated!=0;
 }
 static void table_offset_animated(Word object,const char *selector,struct GuestPoint point,Word animated) { struct ScrollState *scroll=scroll_state(object);scroll->animated=animated!=0;scroll_set_offset(object,selector,point);scroll->animated=0; }
-static void table_begin_updates(Word object,const char *selector) { struct TableState *table=table_state(object);if(table->updates==UINT_MAX)stop("Unbalanced table updates",selector);++table->updates; }
-static void table_end_updates(Word object,const char *selector) { struct TableState *table=table_state(object);if(!table->updates)stop("Unbalanced table updates",selector);if(!--table->updates)table_invalidate(table); }
-static void table_reload_rows(Word object,const char *selector,Word paths,Word animation) { if(!paths)stop("Table row index paths are required",selector);struct TableState *table=table_state(object);struct Sequence *items=(void *)paths;for(size_t i=0;i<items->count;++i)table_position_for_path(table,items->items[i],selector);table_invalidate(table); }
+static void table_updates_commit(struct TableState *,const char *);
+static void table_begin_updates(Word object,const char *selector) { struct TableState *table=table_state(object);if(table->updates==UINT_MAX)stop("Unbalanced table updates",selector);if(!table->updates)table_refresh(table);++table->updates; }
+static void table_end_updates(Word object,const char *selector) { struct TableState *table=table_state(object);if(!table->updates)stop("Unbalanced table updates",selector);if(!--table->updates)table_updates_commit(table,selector); }
+#include "table_updates.inc"
 static Word table_controller_sections(Word object,const char *selector,Word table) { return 1; }
 static Word table_controller_rows(Word object,const char *selector,Word table,Word section) { return 0; }
 static void ui_table_controller_load(Word controller,Word view) { if(!class_inherits(read_word(controller),external_class("_OBJC_CLASS_$_UITableViewController")) || !class_inherits(read_word(view),external_class("_OBJC_CLASS_$_UITableView")))return;struct TableState *table=table_state(view);table->style=view_state(controller)->bar_style;store_weak(&table->source,controller);store_weak(&table->delegate,controller);ui_scroll_input_delegate(view,controller);table->cached=0;table->dirty=1; }
 static void ui_table_controller_appear(Word controller) { if(!class_inherits(read_word(controller),external_class("_OBJC_CLASS_$_UITableViewController")) || !view_state(controller)->clears_selection)return;Word view=controller_loaded_view(controller);if(view && view_state(view)->table)table_select(view,"selectRowAtIndexPath:animated:scrollPosition:",0,0,0); }
 static void table_dealloc(Word object,const char *selector) {
-    struct TableState *table=view_state(object)->table;if(!table)return;table_command(table,4,0,0,0,0);table->closed=1;view_remove(object);table_free_sections(table);
+    struct TableState *table=view_state(object)->table;if(!table)return;table_command(table,4,0,0,0,0);table->closed=1;table_drop_completions(&table->update_completions,NULL);view_remove(object);table_free_sections(table);
     while(table->rows){struct TableRow *row=table->rows;table->rows=row->next;view_remove(row->object);if(row->cell)table_cell_state(row->object)->table=NULL;metal_object_release(row->object);free(row);}
-    struct TableRegistration **registrations=table_registrations(table);while(*registrations){struct TableRegistration *entry=*registrations;*registrations=entry->next;metal_object_release(entry->identifier);free(entry);}metal_object_release(table->header);metal_object_release(table->footer);metal_object_release(table->background);metal_object_release(table->separator_color);metal_object_release(table->selected);destroy_weak(&table->source);destroy_weak(&table->delegate);free(table->heights);view_state(object)->table=NULL;free(table);
+    struct TableRegistration **registrations=table_registrations(table);while(*registrations){struct TableRegistration *entry=*registrations;*registrations=entry->next;metal_object_release(entry->identifier);metal_object_release(entry->nib);free(entry);}metal_object_release(table->update_operations);metal_object_release(table->header);metal_object_release(table->footer);metal_object_release(table->background);metal_object_release(table->separator_color);metal_object_release(table->selected);destroy_weak(&table->source);destroy_weak(&table->delegate);free(table->heights);view_state(object)->table=NULL;free(table);
 }
-JNIEXPORT jlongArray JNICALL HOST_JNI(HostActivity_bindGuestTableRow)(JNIEnv *env,jobject instance,jlong token,jint position,jlong previous,jfloat width) {
-    struct TableState *table=view_state(token)->table;if(!table || table->closed)return NULL;may_unwind=1;int failed=setjmp(boundary);jlongArray result=NULL;
-    if(!failed){double height=0;unsigned kind=0;Word object=table_bind(table,position,previous,width/screen_scale(),&height,&kind);float pixels=(float)(height*screen_scale());uint32_t bits;memcpy(&bits,&pixels,sizeof(bits));struct TableCellState *cell=kind ? NULL : table_cell_state(object);jlong values[]={(jlong)object,bits,kind,cell && !cell->accessory ? cell->accessory_type : 0,cell ? cell->selection_style : 0,cell ? cell->selected : 0};result=(*env)->NewLongArray(env,COUNT(values));if(result)(*env)->SetLongArrayRegion(env,result,0,COUNT(values),values);}
+static Word table_editing_style(struct TableState *table,Word path) { if(!table->source || !find_implementation(table->source,"tableView:commitEditingStyle:forRowAtIndexPath:"))return 0;Method can=find_implementation(table->source,"tableView:canEditRowAtIndexPath:");if(can && !(can(table->source,"tableView:canEditRowAtIndexPath:",table->object,path,0,0)&255))return 0;Method style=table->delegate ? find_implementation(table->delegate,"tableView:editingStyleForRowAtIndexPath:") : NULL;Word result=style ? style(table->delegate,"tableView:editingStyleForRowAtIndexPath:",table->object,path,0,0) : 1;if(result>2)stop("Invalid table editing style","UITableViewDelegate");return result; }
+JNIEXPORT jlongArray JNICALL HOST_JNI(HostActivity_bindGuestTableRow)(JNIEnv *env,jobject instance,jlong token,jint generation,jint position,jlong previous,jfloat width) {
+    struct TableState *table=view_state(token)->table;if(!table || table->closed || table->generation!=(unsigned)generation)return NULL;may_unwind=1;int failed=setjmp(boundary);jlongArray result=NULL;
+    if(!failed){
+        double height=0;unsigned kind=0;Word object=table_bind(table,position,previous,width/screen_scale(),&height,&kind);
+        float pixels=(float)(height*screen_scale());uint32_t bits;memcpy(&bits,&pixels,sizeof(bits));
+        struct TableCellState *cell=kind ? NULL : table_cell_state(object);
+        struct TablePosition row=table_position(table,position);
+        Word path=kind ? 0 : table_path(row.section,row.row),can_move=0;
+        if(path && table->source){
+            Method move=find_implementation(table->source,"tableView:moveRowAtIndexPath:toIndexPath:"),can=find_implementation(table->source,"tableView:canMoveRowAtIndexPath:");
+            can_move=move && (!can || (can(table->source,"tableView:canMoveRowAtIndexPath:",token,path,0,0)&255));
+        }
+        jlong values[]={(jlong)object,bits,kind,cell && !cell->accessory ? cell->accessory_type : 0,
+            cell ? cell->selection_style : 0,cell ? cell->selected : 0,can_move,path ? table_editing_style(table,path) : 0,
+            kind>2 ? -1 : row.section,kind>2 ? (long)kind : kind ? -(long)kind : row.row};
+        result=(*env)->NewLongArray(env,COUNT(values));if(result)(*env)->SetLongArrayRegion(env,result,0,COUNT(values),values);
+    }
     may_unwind=0;if(failed){table->binding=0;table->refreshing=0;input_report_failure(env);}return result;
 }
 JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_guestTableEvent)(JNIEnv *env,jobject instance,jlong token,jint event,jint index,jlong object,jfloat top,jfloat width,jint state) {
     struct TableState *table=view_state(token)->table;if(!table || table->closed)return NULL;may_unwind=1;int failed=setjmp(boundary);
     if(!failed){table_callbacks(table);
-        if(event==2)table_recycle(table,object);
-        else if(event==5 || event==6){struct TableRow *row=table_row_object(table,object);if(row && row->visible)table_row_display(table,row,event==5);}
+        if(event==9){if((unsigned)index==table->generation)table_release_reservations(table);}
+        else if(event==2){if((unsigned)state==table->generation)table_recycle(table,object);}
+        else if(event==8 && table->editing && index>=0 && index<table->total && state>=0 && state<table->total){struct TablePosition from=table_position(table,index),to=table_position(table,state);if(!from.kind && !to.kind){Word path=table_path(from.section,from.row),target=table_path(to.section,to.row);Method move=table->source ? find_implementation(table->source,"tableView:moveRowAtIndexPath:toIndexPath:") : NULL,can=table->source ? find_implementation(table->source,"tableView:canMoveRowAtIndexPath:") : NULL;
+            if(move && (!can || (can(table->source,"tableView:canMoveRowAtIndexPath:",token,path,0,0)&255))){Method proposed=table->delegate ? find_implementation(table->delegate,"tableView:targetIndexPathForMoveFromRowAtIndexPath:toProposedIndexPath:") : NULL;if(proposed)target=proposed(table->delegate,"tableView:targetIndexPathForMoveFromRowAtIndexPath:toProposedIndexPath:",token,path,target,0);if(target){table_position_for_path(table,target,"Row reorder target");table_begin_updates(token,"Row reorder");move(table->source,"tableView:moveRowAtIndexPath:toIndexPath:",token,path,target,0);table_record_update(table,3,from.section,from.row,table_path_component(target,0,"Row reorder"),table_path_component(target,1,"Row reorder"),100,"Row reorder");table_end_updates(token,"Row reorder");}}}}
+        else if(event==7 && table->editing && index>=0 && index<table->total){struct TablePosition position=table_position(table,index);if(!position.kind){Word path=table_path(position.section,position.row);Method can=table->source ? find_implementation(table->source,"tableView:canEditRowAtIndexPath:") : NULL;Method commit=table->source ? find_implementation(table->source,"tableView:commitEditingStyle:forRowAtIndexPath:") : NULL;Word style=table_editing_style(table,path);if(commit && style && (!can || (can(table->source,"tableView:canEditRowAtIndexPath:",token,path,0,0)&255)))commit(table->source,"tableView:commitEditingStyle:forRowAtIndexPath:",token,style,path,0);}}
+        else if(event==5 || event==6){struct TableRow *row=table_row_object(table,object);if((unsigned)state==table->generation && row && row->visible)table_row_display(table,row,event==5);}
         else if(event==3 && index>=0 && index<table->total){struct TablePosition position=table_position(table,index);struct ScrollState *scroll=scroll_state(token);double y=position.origin-top/screen_scale();int changed=fabs(scroll->offset.y-y)>0.001;scroll->offset.y=y;view_state(token)->bounds.y=y;scroll->size.width=width/screen_scale();if(changed)scroll_notify(token);}
         else if(event==4){unsigned previous_state=table->dragging ? 1 : table->decelerating ? 2 : 0;if(state==1 && previous_state!=1 && table->delegate_methods[12])table->delegate_methods[12](table->delegate,table_delegate_callbacks[12],token,0,0,0);
             if(previous_state==1 && state!=1 && table->delegate_methods[13])table->delegate_methods[13](table->delegate,table_delegate_callbacks[13],token,state==2,0,0);
@@ -358,11 +430,18 @@ static Method ui_tables_method(Word object,const char *selector,const char *rece
         const char *setters[]={"setSelectionStyle:","setAccessoryType:","setAccessoryView:","setBackgroundView:","setSelectedBackgroundView:","setIndentationLevel:"};for(unsigned i=0;i<COUNT(setters);++i)if(!strcmp(selector,setters[i]))return (Method)table_cell_set_property;
     }
     if(class_inherits(cls,external_class("_OBJC_CLASS_$_UITableView"))){
+        if(!strcmp(selector,"registerNib:forCellReuseIdentifier:"))return (Method)table_register_nib;
+        if(!strcmp(selector,"insertRowsAtIndexPaths:withRowAnimation:") || !strcmp(selector,"deleteRowsAtIndexPaths:withRowAnimation:"))return (Method)table_change_rows;
+        if(!strcmp(selector,"moveRowAtIndexPath:toIndexPath:"))return (Method)table_move_row;
+        if(!strcmp(selector,"insertSections:withRowAnimation:") || !strcmp(selector,"deleteSections:withRowAnimation:") || !strcmp(selector,"reloadSections:withRowAnimation:"))return (Method)table_change_sections;
+        if(!strcmp(selector,"moveSection:toSection:"))return (Method)table_move_section;
+        if(!strcmp(selector,"performBatchUpdates:completion:"))return (Method)table_perform_updates;
+        if(!strcmp(selector,"setEditing:"))return (Method)table_set_editing_plain;if(!strcmp(selector,"setEditing:animated:"))return (Method)table_set_editing;if(!strcmp(selector,"isEditing"))return (Method)table_is_editing;
         if(!strcmp(selector,"initWithFrame:style:"))return (Method)table_init;if(!strcmp(selector,"initWithFrame:"))return (Method)table_init_frame;if(!strcmp(selector,"init"))return (Method)table_init_plain;if(!strcmp(selector,"reloadData"))return (Method)table_reload;if(!strcmp(selector,"numberOfSections"))return (Method)table_sections;if(!strcmp(selector,"numberOfRowsInSection:"))return (Method)table_number_rows;
         if(!strcmp(selector,"dequeueReusableCellWithIdentifier:"))return (Method)table_dequeue;if(!strcmp(selector,"dequeueReusableCellWithIdentifier:forIndexPath:"))return (Method)table_dequeue_path;if(!strcmp(selector,"registerClass:forCellReuseIdentifier:"))return (Method)table_register;
         if(!strcmp(selector,"visibleCells") || !strcmp(selector,"indexPathsForVisibleRows"))return (Method)table_visible;if(!strcmp(selector,"cellForRowAtIndexPath:"))return (Method)table_cell_at_path;if(!strcmp(selector,"indexPathForCell:"))return (Method)table_path_for_cell;if(!strcmp(selector,"indexPathForSelectedRow") || !strcmp(selector,"indexPathsForSelectedRows"))return (Method)table_selected_paths;
         if(!strcmp(selector,"selectRowAtIndexPath:animated:scrollPosition:"))return (Method)table_select;if(!strcmp(selector,"deselectRowAtIndexPath:animated:"))return (Method)table_deselect;if(!strcmp(selector,"scrollToRowAtIndexPath:atScrollPosition:animated:"))return (Method)table_scroll_row;if(!strcmp(selector,"setContentOffset:animated:"))return (Method)table_offset_animated;if(!strcmp(selector,"contentSize"))return (Method)table_content_size;
-        if(!strcmp(selector,"rectForRowAtIndexPath:"))return (Method)table_row_rect;if(!strcmp(selector,"indexPathForRowAtPoint:"))return (Method)table_path_at_point;if(!strcmp(selector,"beginUpdates"))return (Method)table_begin_updates;if(!strcmp(selector,"endUpdates"))return (Method)table_end_updates;if(!strcmp(selector,"reloadRowsAtIndexPaths:withRowAnimation:"))return (Method)table_reload_rows;
+        if(!strcmp(selector,"rectForRowAtIndexPath:"))return (Method)table_row_rect;if(!strcmp(selector,"indexPathForRowAtPoint:"))return (Method)table_path_at_point;if(!strcmp(selector,"beginUpdates"))return (Method)table_begin_updates;if(!strcmp(selector,"endUpdates"))return (Method)table_end_updates;if(!strcmp(selector,"reloadRowsAtIndexPaths:withRowAnimation:"))return (Method)table_change_rows;
         if(!strcmp(selector,"separatorInset"))return (Method)table_separator;if(!strcmp(selector,"setSeparatorInset:"))return (Method)table_set_separator;
         const char *getters[]={"dataSource","delegate","style","tableHeaderView","tableFooterView","backgroundView","separatorColor","separatorStyle","allowsSelection","allowsMultipleSelection","cellLayoutMarginsFollowReadableWidth","isDragging","isDecelerating"};for(unsigned i=0;i<COUNT(getters);++i)if(!strcmp(selector,getters[i]))return (Method)table_property;
         const char *setters[]={"setDataSource:","setDelegate:","setTableHeaderView:","setTableFooterView:","setBackgroundView:","setSeparatorColor:","setSeparatorStyle:","setAllowsSelection:","setAllowsMultipleSelection:","setCellLayoutMarginsFollowReadableWidth:"};for(unsigned i=0;i<COUNT(setters);++i)if(!strcmp(selector,setters[i]))return (Method)table_set_property;

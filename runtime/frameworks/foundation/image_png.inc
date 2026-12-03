@@ -18,8 +18,11 @@ static unsigned char png_paeth(unsigned char left,unsigned char up,unsigned char
     return a<=b && a<=c ? left : b<=c ? up : corner;
 }
 
+static pthread_mutex_t image_png_mutex=PTHREAD_MUTEX_INITIALIZER;
+static void image_png_unlock(void *unused) { pthread_mutex_unlock(&image_png_mutex); }
 static Word image_png(struct HostObject *image) {
     if (!image) return 0;
+    pthread_mutex_lock(&image_png_mutex);GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary,.unwind_cleanup=image_png_unlock};active_guest_call_boundary=&call;if(setjmp(call.environment)){active_guest_call_boundary=call.previous;pthread_mutex_unlock(&image_png_mutex);propagate_guest_failure();}
     if (image->content[3]) return image->content[3];
     struct HostObject *original=(void *)image->content[0];
     if (!original) return 0;

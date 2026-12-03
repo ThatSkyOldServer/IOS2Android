@@ -35,7 +35,10 @@ final class PhotoLibrary {
     private static final class Request {
         final long token;
         final byte[] bytes;
-        Request(long token, byte[] bytes) { this.token = token; this.bytes = bytes; }
+        final String video;
+        final Completion handler;
+        Request(long token, byte[] bytes) { this(token,bytes,null,null); }
+        Request(long token, byte[] bytes,String video,Completion handler) { this.token = token; this.bytes = bytes; this.video=video; this.handler=handler; }
     }
     PhotoLibrary(Activity activity, Handler main, Executor workers, Completion completion,Events events) {
         this.activity = activity; this.main = main; this.workers = workers; this.completion = completion;this.events=events;
@@ -53,6 +56,18 @@ final class PhotoLibrary {
             submit(request);
         });
     }
+    void saveVideo(long token,String path) {
+        saveVideo(token,path,null);
+    }
+    void saveVideo(long token,String path,Completion handler) {
+        main.post(() -> {
+            Request request=new Request(token,null,path,handler);
+            if(closed || activity.isFinishing() || activity.isDestroyed()){finish(request,512,"Video save activity is no longer available");return;}
+            if(path==null || !new File(path).isFile()){finish(request,260,"Video file is unavailable");return;}
+            if(Build.VERSION.SDK_INT<=28 && activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)!=PackageManager.PERMISSION_GRANTED){pendingPermission.add(request);requestNextPermission();return;}
+            submit(request);
+        });
+    }
     boolean permissionResult(int code, int[] results) {
         if(code!=READ_REQUEST)return false;readPermissionPending=false;finishPermissions(permissionAccess,authorization(permissionAccess));requestNextPermission();return true;
     }
@@ -66,7 +81,7 @@ final class PhotoLibrary {
         pendingPermission.clear();
     }
     private void finish(Request request, long code, String description) {
-        main.post(() -> completion.complete(request.token, code, description));
+        main.post(() -> (request.handler!=null ? request.handler : completion).complete(request.token, code, description));
     }
     private void submit(Request request) {
         try { workers.execute(() -> write(request)); }
@@ -76,23 +91,33 @@ final class PhotoLibrary {
         ContentResolver resolver = activity.getContentResolver();
         Uri uri = null;
         try {
-            String name = BuildProfile.APP_NAME + "-" + UUID.randomUUID() + ".png";
+            boolean video=request.video!=null;
+            String mime="image/png",extension=".png",directoryName=Environment.DIRECTORY_PICTURES;
+            if(video){
+                android.media.MediaExtractor extractor=new android.media.MediaExtractor();boolean found=false;
+                try{extractor.setDataSource(request.video);for(int i=0;i<extractor.getTrackCount();i++){String type=extractor.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME);if(type!=null && type.startsWith("video/")){extractor.selectTrack(i);found=extractor.getSampleTime()>=0;break;}}}finally{extractor.release();}
+                if(!found)throw new IOException("File has no readable video samples");
+                boolean mov=false;try(java.io.RandomAccessFile file=new java.io.RandomAccessFile(request.video,"r")){mov=file.length()>=12 && file.readInt()>=16 && file.readInt()==0x66747970 && file.readInt()==0x71742020;}
+                mime=mov ? "video/quicktime" : "video/mp4";extension=mov ? ".mov" : ".mp4";directoryName=Environment.DIRECTORY_MOVIES;
+            }
+            String name = BuildProfile.APP_NAME + "-" + UUID.randomUUID() + extension;
             ContentValues values = new ContentValues();
             values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
-            values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+            values.put(MediaStore.Images.Media.MIME_TYPE, mime);
             if (Build.VERSION.SDK_INT >= 29) {
-                values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/" + BuildProfile.APP_NAME);
+                values.put(MediaStore.Images.Media.RELATIVE_PATH, directoryName + "/" + BuildProfile.APP_NAME);
                 values.put(MediaStore.Images.Media.IS_PENDING, 1);
             } else {
-                File directory = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), BuildProfile.APP_NAME);
+                File directory = new File(Environment.getExternalStoragePublicDirectory(directoryName), BuildProfile.APP_NAME);
                 if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Cannot create photo directory");
                 values.put(MediaStore.Images.Media.DATA, new File(directory, name).getAbsolutePath());
             }
-            uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+            uri = resolver.insert(video ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI : MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
             if (uri == null) throw new IOException("MediaStore did not create a photo");
             try (OutputStream output = resolver.openOutputStream(uri, "w")) {
                 if (output == null) throw new IOException("MediaStore did not open the photo");
-                output.write(request.bytes);
+                if(video)try(java.io.InputStream input=new java.io.FileInputStream(request.video)){byte[] buffer=new byte[65536];for(int n;(n=input.read(buffer))!=-1;)output.write(buffer,0,n);}
+                else output.write(request.bytes);
             }
             if (Build.VERSION.SDK_INT >= 29) {
                 values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0);

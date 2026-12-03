@@ -1,9 +1,4 @@
-"""Catalogue exact-IPA interfaces and conservatively infer Objective-C receivers.
-
-All selectors and imports are inventoried. Known receiver/selector pairs are
-probed by the Android runtime without invoking methods. Unresolved receivers,
-dynamic dispatch, and conditional API semantics remain explicit limitations.
-"""
+"""Inventory interfaces and infer receivers without invoking guest methods."""
 from collections import defaultdict
 import json
 import re

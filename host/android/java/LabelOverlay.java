@@ -122,6 +122,10 @@ class LabelOverlay extends FrameLayout {
         int saved=canvas.save();if(entry.clips!=null)for(Path clip:entry.clips)canvas.clipPath(clip);if(entry.transform!=null)canvas.concat(entry.transform);
         boolean drawn=super.drawChild(canvas,child,time);canvas.restoreToCount(saved);return drawn;
     }
+    void drawBehind(Canvas canvas,View boundary) {
+        int count=getChildCount();long time=getDrawingTime();
+        for(int i=0;i<count;i++){View child=getChildAt(getChildDrawingOrder(count,i));if(child==boundary)break;if(child.getVisibility()==View.VISIBLE)drawChild(canvas,child,time);}
+    }
     private boolean dispatchChild(View child,MotionEvent event,boolean hit) {
         Entry entry=entries.get(child);if(entry==null)return false;
         if(entry.transform!=null && !entry.invertible)return false;

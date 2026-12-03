@@ -22,9 +22,11 @@ static void json_mutability(Word object,Word options) {
         ((struct HostObject *)object)->isa=external_class("_OBJC_CLASS_$_NSMutableString");
 }
 static Word json_parse(Word cls,const char *selector,struct HostObject *data,Word options,Word *error) {
-    if (!data || data->content[0]>UINT32_MAX || (options&~(Word)7)) return serialization_error(error,"Invalid JSON input or options");
+    if (!data || (options&~(Word)7)) return serialization_error(error,"Invalid JSON input or options");
+    struct DataView view=data_view((Word)data,selector);
+    if (view.length>UINT32_MAX) return serialization_error(error,"Invalid JSON input or options");
     plist_t root=NULL;
-    if (plist_from_json((void *)data_buffer(data),(uint32_t)data->content[0],&root)!=PLIST_ERR_SUCCESS)
+    if (plist_from_json((const char *)view.bytes,(uint32_t)view.length,&root)!=PLIST_ERR_SUCCESS)
         return serialization_error(error,"Invalid JSON document");
     plist_type type=plist_get_node_type(root);
     if (!(options&4) && type!=PLIST_DICT && type!=PLIST_ARRAY) { plist_free(root); return serialization_error(error,"JSON root must be an object or array"); }

@@ -35,6 +35,8 @@ final class WebContent {
     private final HashMap<Long, Page> pages = new HashMap<>();
     private long dialogSequence;
     private boolean closed;
+    private static volatile boolean sessionDataPossible;
+    static void recordSessionUse(){sessionDataPossible=true;}
     private static Method addStartScript, removeStartScript;
     private static boolean scriptSupport, scriptSupportKnown;
 
@@ -85,6 +87,33 @@ final class WebContent {
             callback.alpha(token,page.panel,metrics[4]);
     }
     View view(long token) { Page page=pages.get(token);return page==null ? null : page.panel; }
+    private final java.util.HashSet<Removal> removals=new java.util.HashSet<>();
+    private final class Removal {
+        boolean finished;
+        final android.webkit.ValueCallback<Boolean> completed;
+        Removal(android.webkit.ValueCallback<Boolean> completed){this.completed=completed;removals.add(this);}
+        void finish(boolean success){if(finished)return;finished=true;removals.remove(this);completed.onReceiveValue(success);}
+    }
+    void removeData(int types,android.webkit.ValueCallback<Boolean> completed) {
+        // Framework cache/storage deletion has no complete, type-specific completion contract.
+        if((types&~20)!=0 || closed || activity.isDestroyed()){completed.onReceiveValue(false);return;}
+        // JavaScript cannot clear session namespaces for history entries or cross-origin frames.
+        // Accept only a session that has never hosted a document in this process.
+        if((types&16)!=0 && sessionDataPossible){completed.onReceiveValue(false);return;}
+        Removal removal=new Removal(completed);
+        try {
+            if((types&4)!=0){
+                android.webkit.CookieManager cookies=android.webkit.CookieManager.getInstance();
+                cookies.removeAllCookies(removed->{
+                    if(removal.finished)return;
+                    boolean success;
+                    try{cookies.flush();success=!cookies.hasCookies();}
+                    catch(RuntimeException | LinkageError failure){success=false;}
+                    removal.finish(success);
+                });
+            } else removal.finish(true);
+        } catch(RuntimeException | LinkageError failure){removal.finish(false);}
+    }
     void command(long token,String action,String input) {
             if(closed || activity.isDestroyed())return;
             if(action.equals("close")) { Page removed=pages.remove(token);if(removed!=null)removed.destroy();return; }
@@ -134,7 +163,7 @@ final class WebContent {
                 } else page.fail(-1000,"This navigation method is unavailable.",url);
             } catch(Exception | LinkageError failure) { page.fail(-1,"Unable to load this page.",page.url); }
     }
-    void close() { closed=true;for(Page page:pages.values())page.destroy();pages.clear(); }
+    void close() { closed=true;for(Removal removal:new java.util.ArrayList<>(removals))removal.finish(false);for(Page page:pages.values())page.destroy();pages.clear(); }
 
     private final class Page {
         final long token;
@@ -157,13 +186,18 @@ final class WebContent {
             int contentHeight(){return computeVerticalScrollRange();}
         }
         Page(long token) {
-            this.token=token;panel=new FrameLayout(activity);
+            this.token=token;panel=new FrameLayout(activity){
+                @Override public boolean dispatchTouchEvent(android.view.MotionEvent event){
+                    return HostActivity.dispatchGuestWidget(this,token,event,super::dispatchTouchEvent);
+                }
+            };
             error=new TextView(activity);error.setText("Unable to load this page. Tap to retry.");error.setGravity(android.view.Gravity.CENTER);error.setTextColor(new ModalPresenter.Palette(activity).foreground);
             error.setBackgroundColor(new ModalPresenter.Palette(activity).surface);error.setVisibility(View.GONE);error.setOnClickListener(view->event(this,0,0,fields("url",url,"type",3)));
             panel.addView(error,new FrameLayout.LayoutParams(-1,-1));
         }
         void createWeb() {
             try{
+            recordSessionUse();
             web=new DocumentView();
             web.getSettings().setAllowFileAccess(false);web.getSettings().setAllowContentAccess(false);web.getSettings().setDomStorageEnabled(true);
             if(Build.VERSION.SDK_INT>=33)try{web.getSettings().setAlgorithmicDarkeningAllowed(new ModalPresenter.Palette(activity).dark);}catch(UnsupportedOperationException | LinkageError unavailable){}

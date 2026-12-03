@@ -1,6 +1,7 @@
  
 #define VKD(name) ({ static PFN_##name cached; PFN_##name fn=__atomic_load_n(&cached,__ATOMIC_ACQUIRE); if (!fn) { fn=(PFN_##name)vulkan.get_device_proc(vulkan.device,#name); __atomic_store_n(&cached,fn,__ATOMIC_RELEASE); } fn; })
 struct MetalCommandResource { Word object; size_t slot; };
+struct MetalCommandCleanup { struct MetalCommandCleanup *next; void (*destroy)(struct MetalCommandCleanup *); };
 struct MetalCommandPool {
     VkCommandPool native; VkCommandBuffer render,prologue; VkFence fence; VkQueryPool timestamps,gpu_timestamps;
     pthread_mutex_t mutex; struct MetalCommandPool *next;
@@ -16,8 +17,10 @@ struct MetalCommandPool {
 struct MetalQueue {
     struct HostObject object;
     pthread_mutex_t mutex;
+    pthread_cond_t drained;
     VkCommandPool pool;
     Word submission_queue,completion_queue;
+    Word requested_counters;
     struct Sequence *sample_handlers;
     size_t max_buffers;
     int background_pid,skip_render,execution_enabled,profiling_enabled;
@@ -37,10 +40,13 @@ struct MetalCommand {
     pthread_mutex_t mutex;
     pthread_cond_t condition;
     VkFence fence;
+    uint64_t completion_value;
+    struct MetalUploadBatch *joined_upload;
     Word error,active_encoder;
     unsigned gpu_done,handlers_done,callback_failed,recorded_operations;
     struct MetalCommandTexture *textures,*texture_buckets[64];
     struct MetalCommandHandler *scheduled,*completed;
+    struct MetalCommandCleanup *cleanups;
     struct MetalRenderEncoder *render_encoders;
     struct MetalComputeEncoder *compute_encoders;
     struct MetalRenderSnapshot *snapshots;
@@ -51,8 +57,10 @@ struct MetalCommand {
     unsigned gpu_timestamps,gpu_time_valid;
     double gpu_start,gpu_end;
 #if I2A_DEVELOPMENT
+    struct MetalBatchProbe *completion_probe;
+    unsigned completion_probe_slot;
     unsigned diagnostic_pass_enabled,diagnostic_pass_count,diagnostic_pass_overflow;
-    uint64_t diagnostic_present_generation;
+    uint64_t diagnostic_present_generation,diagnostic_submit_ns,diagnostic_ordered_draws;
     unsigned diagnostic_submission_index;
     struct MetalPassTiming diagnostic_pass[METAL_DIAGNOSTIC_PASSES];
 #endif
@@ -65,6 +73,7 @@ static void metal_command_destroy(Word);
 static void metal_queue_destroy(Word);
 static void metal_buffer_dispose(struct MetalBuffer *);
 static void metal_queue_drain(struct MetalQueue *);
+static void metal_submission_boundary(void);
 static void metal_queue_unlink_locked(struct MetalQueue *queue,struct MetalCommand *command) {
     if (!command->queued) return;
     if (command->queue_previous) command->queue_previous->queue_next=command->queue_next;
@@ -73,8 +82,7 @@ static void metal_queue_unlink_locked(struct MetalQueue *queue,struct MetalComma
     else queue->pending_tail=command->queue_previous;
     command->queue_previous=command->queue_next=NULL; command->queued=0;
 }
-/* The caller holds the command mutex. An uncommitted reservation is removed
- * by its destructor; commit's existing completion reference pins ready work. */
+/* Caller holds the command mutex; reservations and ready work retain separate owners. */
 static void metal_enqueue_locked(struct MetalCommand *command) {
     struct MetalQueue *queue=(void *)command->object.content[0];
     pthread_mutex_lock(&queue->mutex);
@@ -98,9 +106,7 @@ static size_t metal_command_resource_hash(Word object,size_t capacity) {
 }
 static void metal_command_hold(struct MetalCommand *command,Word object) {
     if (!object) return;
-    /* A recording pool has exactly one command owner. Offset-only rebinding
-     * skips this call; repeated resources probe in O(1), retain only once.
-     * Warmed-up pools reuse both arrays instead of allocating per draw/frame. */
+    /* Each recording pool retains each distinct resource once. */
     struct MetalCommandPool *pool=command->pool_owner;
     if (pool->resource_capacity) {
         size_t slot=metal_command_resource_hash(object,pool->resource_capacity);
@@ -138,9 +144,11 @@ static void metal_command_use(struct MetalCommand *command,Word object) {
     if (command->retained_references) metal_command_hold(command,object);
 }
 static void metal_command_release_resources(struct MetalCommand *command) {
+    while(command->cleanups) {
+        struct MetalCommandCleanup *item=command->cleanups;command->cleanups=item->next;item->destroy(item);
+    }
     struct MetalCommandPool *pool=command->pool_owner;
-    /* Visit only this command's distinct resources, not the allocated table
-     * capacity or any global registry. The real GPU fence has already passed. */
+    /* Release this command's distinct resources after its GPU fence. */
     while (pool->resource_count) {
         struct MetalCommandResource *use=&pool->resources[--pool->resource_count];
         pool->resource_buckets[use->slot]=0;
@@ -154,8 +162,9 @@ static Word metal_queue_create(Word device,size_t maximum) {
     queue->object.isa=external_class("_OBJC_CLASS_$_I2AMetalCommandQueue");
     queue->object.content[0]=device; queue->max_buffers=maximum;
     queue->background_pid=getpid(); queue->execution_enabled=1;
-    pthread_mutex_init(&queue->mutex,NULL);
+    pthread_mutex_init(&queue->mutex,NULL);pthread_cond_init(&queue->drained,NULL);
     queue->sample_handlers=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));
+    queue->sample_handlers->owns_items=0; /* Existing _Block_copy/_Block_release own these handlers. */
     if (vulkan.available) {
         pthread_once(&metal_completion_once,metal_completion_initialize);
         if(!metal_completion_queue || !metal_completion_enqueue)stop("Metal completion queue unavailable","libdispatch");
@@ -165,7 +174,7 @@ static Word metal_queue_create(Word device,size_t maximum) {
         VkResult result=create(vulkan.device,&info,NULL,&queue->pool);
         if (result!=VK_SUCCESS) {
             LOG("Vulkan command pool creation failed: %d",result);
-            pthread_mutex_destroy(&queue->mutex); free(queue->sample_handlers->items); free(queue->sample_handlers); free(queue); return 0;
+            pthread_cond_destroy(&queue->drained);pthread_mutex_destroy(&queue->mutex); sequence_destroy(queue->sample_handlers); free(queue); return 0;
         }
         LOG("Vulkan command queue pool created (family=%u)",vulkan.queue_family);
         struct MetalCommandPool *pool=calloc(1,sizeof(*pool));
@@ -217,22 +226,22 @@ static void metal_pool_destroy(struct MetalQueue *queue,struct MetalCommandPool 
 }
 static void metal_queue_destroy(Word value) {
     struct MetalQueue *queue=(void *)value;
-    /* Every live command retains its queue, including pending reservations and
-     * completion work. The final release therefore owns only idle pools. */
+    /* Live commands retain the queue; final release owns only idle pools. */
     while (queue->free_pools) {
         struct MetalCommandPool *pool=queue->free_pools;queue->free_pools=pool->next;
         metal_pool_destroy(queue,pool);
     }
     for (size_t i=0;queue->sample_handlers && i<queue->sample_handlers->count;++i)
         _Block_release((void *)queue->sample_handlers->items[i]);
-    if (queue->sample_handlers) { free(queue->sample_handlers->items);free(queue->sample_handlers); }
+    if (queue->sample_handlers) { sequence_destroy(queue->sample_handlers); }
+    metal_object_release(queue->requested_counters);
     void (*release)(void *)=dispatch_export("dispatch_release");
     if (release) {
         if (queue->submission_queue) release((void *)queue->submission_queue);
         if (queue->completion_queue) release((void *)queue->completion_queue);
     }
     metal_object_release(queue->object.content[1]);
-    pthread_mutex_destroy(&queue->mutex);free(queue);
+    pthread_cond_destroy(&queue->drained);pthread_mutex_destroy(&queue->mutex);free(queue);
 }
 static Word metal_command_buffer(struct MetalQueue *queue,const char *selector) {
     uint64_t diagnostic_begin=render_diagnostic_clock();
@@ -345,9 +354,30 @@ static void metal_queue_set_stat(struct MetalQueue *queue,const char *selector,W
     else queue->stat_locations=value;
     pthread_mutex_unlock(&queue->mutex);
 }
+static int metal_queue_request_counters(struct MetalQueue *queue,const char *selector,Word counters) {
+    Word snapshot=0;
+    if (counters) {
+        Word cls=external_class("_OBJC_CLASS_$_NSArray");
+        if (!class_inherits(read_word(counters),cls)) return -1;
+        snapshot=sequence_from_array(cls,selector,(struct Sequence *)counters);
+    }
+    pthread_mutex_lock(&queue->mutex);
+    Word previous=queue->requested_counters;
+    queue->requested_counters=snapshot;
+    pthread_mutex_unlock(&queue->mutex);
+    metal_object_release(previous);
+    return 0;
+}
+static Word metal_queue_requested_counters(struct MetalQueue *queue) {
+    pthread_mutex_lock(&queue->mutex);
+    Word snapshot=metal_object_retain(queue->requested_counters);
+    pthread_mutex_unlock(&queue->mutex);
+    return metal_object_autorelease(snapshot);
+}
 static void metal_finish_gl(void *unused) { glFinish(); }
 static void metal_queue_finish(Word object,const char *selector) {
     if (vulkan.available) {
+        metal_submission_boundary();
         PFN_vkQueueWaitIdle wait=(PFN_vkQueueWaitIdle)vulkan.get_device_proc(vulkan.device,"vkQueueWaitIdle");
         pthread_mutex_lock(&vulkan_mutex);
         VkResult result=wait(vulkan.queue);
@@ -356,7 +386,7 @@ static void metal_queue_finish(Word object,const char *selector) {
     } else graphics_run(metal_finish_gl,NULL);
 }
 static void metal_debug_boundary(void *unused) { glFlush(); }
-static void metal_queue_boundary(void) { if (!vulkan.available) graphics_run(metal_debug_boundary,NULL); }
+static void metal_queue_boundary(void) { if (vulkan.available) metal_submission_boundary(); else graphics_run(metal_debug_boundary,NULL); }
 static Method metal_queue_method(Word object,const char *selector,const char *receiver,int class_receiver) {
     if (!receiver || class_receiver) return NULL;
     if (!strcmp(receiver,"_OBJC_CLASS_$_I2AMetalCommandQueue")) {
@@ -367,6 +397,8 @@ static Method metal_queue_method(Word object,const char *selector,const char *re
         if (!strcmp(selector,"label")) return (Method)metal_queue_label;
         if (!strcmp(selector,"setLabel:")) return (Method)metal_queue_set_label;
         if (!strcmp(selector,"addPerfSampleHandler:")) return (Method)metal_add_perf_handler;
+        if (!strcmp(selector,"requestCounters:")) return (Method)metal_queue_request_counters;
+        if (!strcmp(selector,"getRequestedCounters")) return (Method)metal_queue_requested_counters;
         if (!strcmp(selector,"getGPUPriority") || !strcmp(selector,"getBackgroundGPUPriority")) return (Method)metal_queue_priority;
         if (!strcmp(selector,"setGPUPriority:") || !strcmp(selector,"setBackgroundGPUPriority:")) return (Method)metal_queue_set_priority;
         if (!strcmp(selector,"setGPUPriority:offset:") || !strcmp(selector,"setBackgroundGPUPriority:offset:")) return (Method)metal_queue_set_priority_offset;

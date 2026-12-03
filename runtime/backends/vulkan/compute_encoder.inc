@@ -153,8 +153,7 @@ static void metal_compute_transition(struct MetalCommand *command,struct MetalTe
 }
 static void metal_compute_descriptors(struct MetalComputeEncoder *encoder) {
     struct MetalComputeState *state=encoder->state;struct MetalCompute *pipeline=state->pipeline;
-    /* No other encoder can run before endEncoding. Unchanged bindings retain
-     * their descriptors and GENERAL image layouts throughout this encoder. */
+    /* Unchanged bindings retain descriptors and layouts until endEncoding. */
     if (!state->dirty && state->descriptors) return;
     const struct ShaderSpec *spec=pipeline->function->spec;
     VkWriteDescriptorSet writes[128];VkDescriptorBufferInfo buffers[128];VkDescriptorImageInfo images[128];unsigned count=0;

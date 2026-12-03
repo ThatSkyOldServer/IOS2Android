@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define I2A_RUNTIME_INTERFACE 2
+#define I2A_RUNTIME_INTERFACE 4
 typedef uintptr_t I2AObject;
 typedef I2AObject (*I2AMethod)(I2AObject,const char *,I2AObject,I2AObject,I2AObject,I2AObject);
 struct I2ADisplay { int width,height; double scale; };
@@ -12,7 +12,7 @@ struct I2AModal {
     I2AObject title,message;
     unsigned style,count;
     struct I2AModalAction actions[8];
-    /* Optional adapter-owned presentation. Text attributes use the UIKit bridge. */
+    /* Optional external presentation with UIKit text attributes. */
     const char *presentation,*image_name;
     I2AObject attributed_title,attributed_message;
 };
@@ -29,6 +29,10 @@ struct I2ARuntimeAPI {
     I2AObject (*copy_text)(const char *);
     I2AObject (*empty_products_response)(I2AObject);
     void (*fail)(const char *,const char *);
+    /* Encode on the caller's uncommitted command; return a borrowed texture or zero. */
+    I2AObject (*encode_srgb_pixel_buffer)(I2AObject,I2AObject,I2AObject);
+    /* Write a process-local library reference; return its byte count or zero. */
+    size_t (*shader_library_reference)(const char *,void *,size_t);
 };
 struct I2AExtension {
     unsigned version,size;

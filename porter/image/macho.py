@@ -54,6 +54,54 @@ def binding_offset(raw, image, address, expected):
     raise ValueError(f'Native binding bytes differ at {address:#x}')
 
 
+def header_padding_candidates(image, alignment=16):
+    """Mapped __TEXT header padding; callers must verify unused overlay bytes."""
+    if type(alignment) is not int or alignment < 4 or alignment & (alignment - 1):
+        raise ValueError('Header padding alignment must be a power of two >= 4')
+    text = image.get_segment('__TEXT')
+    if text is None or text.file_offset != 0 or not list(text.sections):
+        raise ValueError('Missing mapped text header')
+    first = (32 + image.header.sizeof_cmds + alignment - 1) & ~(alignment - 1)
+    last = min(section.offset for section in text.sections)
+    if not first <= last <= text.file_size:
+        raise ValueError('Invalid mapped header padding bounds')
+    for offset in range(first, last, alignment):
+        yield offset, text.virtual_address + offset
+
+
+def check_header_padding(overlay, image, offset, size):
+    text = image.get_segment('__TEXT')
+    if (type(size) is not int or size <= 0 or text is None or text.file_offset != 0
+            or offset < 32 + image.header.sizeof_cmds
+            or offset + size > min(section.offset for section in text.sections)
+            or offset + size > text.file_size or offset + size > len(overlay.data)
+            or overlay.data[offset:offset + size] != bytes(size)):
+        raise ValueError('Mapped header padding is unavailable')
+
+
+def find_header_padding(overlay, image, size, alignment=16):
+    if type(size) is not int or size <= 0:
+        raise ValueError('Header padding size must be positive')
+    for offset, address in header_padding_candidates(image, alignment):
+        try:
+            check_header_padding(overlay, image, offset, size)
+        except ValueError:
+            continue
+        return offset, address
+    raise ValueError('No unused mapped header padding fits the patch')
+
+
+def check_section_padding(raw, image, address, size, before, after):
+    """Verify an exact, zero-filled, file-backed gap without loader fixups."""
+    left, right = image.get_section(before), image.get_section(after)
+    if (type(size) is not int or size <= 0 or left is None or right is None
+            or left.virtual_address + left.size != address or address + size != right.virtual_address):
+        raise ValueError('Patch slot is not the declared section padding')
+    binding_offset(raw, image, address, bytes(size))
+    if any(address <= item.address < address + size for item in (*image.relocations, *image.bindings)):
+        raise ValueError('Patch slot overlaps a loader fixup')
+
+
 def mapped_segments(image, byte_count):
     base = image.imagebase
     segments = sorted((s for s in image.segments if s.name != '__PAGEZERO' and s.virtual_size),

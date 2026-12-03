@@ -28,7 +28,7 @@ static void ui_share_present(Word presenter,const char *selector,Word object,Wor
     struct Sequence *items=(void *)s->items;
     Word text=mutable_string(external_class("_OBJC_CLASS_$_NSMutableString"));
     JNIEnv *env=attached_environment(selector);
-    jclass cls=(*env)->GetObjectClass(env,activity),strings=(*env)->FindClass(env,"java/lang/String"),bytes_class=(*env)->FindClass(env,"[B");
+    jclass cls=host_class_local(env),strings=(*env)->FindClass(env,"java/lang/String"),bytes_class=(*env)->FindClass(env,"[B");
     jobjectArray data=(*env)->NewObjectArray(env,(jsize)items->count,bytes_class,NULL);
     jobjectArray files=(*env)->NewObjectArray(env,(jsize)items->count,strings,NULL);
     unsigned text_count=0,unsupported=0;
@@ -66,16 +66,16 @@ static void ui_share_present(Word presenter,const char *selector,Word object,Wor
     jobjectArray types=(*env)->NewObjectArray(env,count,strings,NULL);
     for (size_t i=0;i<count;++i) { jstring value=http_java_string(env,excluded->items[i]); (*env)->SetObjectArrayElement(env,types,i,value); if (value) (*env)->DeleteLocalRef(env,value); }
     jmethodID show=(*env)->GetMethodID(env,cls,"showGuestShare","(JLjava/lang/String;[[B[Ljava/lang/String;[Ljava/lang/String;)V"); jstring body=http_java_string(env,text);
-    (*env)->CallVoidMethod(env,activity,show,(jlong)object,body,data,files,types);
+    host_call_void(env,show,(jlong)object,body,data,files,types);
     (*env)->DeleteLocalRef(env,data); (*env)->DeleteLocalRef(env,files); (*env)->DeleteLocalRef(env,bytes_class);
     if (body) (*env)->DeleteLocalRef(env,body); (*env)->DeleteLocalRef(env,types); (*env)->DeleteLocalRef(env,strings); (*env)->DeleteLocalRef(env,cls);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env); stop("Android share preparation failed",selector); }
 }
 static void ui_share_clear(struct ShareState *s) { if (s->presenter) view_state(s->presenter)->presented=0; view_state(s->object)->presenting=0; s->presenter=0; }
 static void ui_share_dismiss(Word object,const char *selector,Word completion) {
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
     jmethodID dismiss=(*env)->GetMethodID(env,cls,"dismissGuestShare","(JJ)V");
-    (*env)->CallVoidMethod(env,activity,dismiss,(jlong)object,(jlong)completion); (*env)->DeleteLocalRef(env,cls);
+    host_call_void(env,dismiss,(jlong)object,(jlong)completion); (*env)->DeleteLocalRef(env,cls);
 }
 JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_completeGuestShare)(JNIEnv *env,jobject instance,jlong token,jint result) {
     struct ShareState *s=share_state((Word)token); may_unwind=1; snprintf(stage,sizeof(stage),"Original share callback"); int failed=setjmp(boundary);

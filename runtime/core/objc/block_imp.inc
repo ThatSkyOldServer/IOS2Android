@@ -1,6 +1,4 @@
-/* ARM64 IMP(self, _cmd, ...) -> Block.invoke(block, self, ...).
- * Both signatures consume two integer argument slots. x2-x8, vector
- * arguments, stack arguments and the caller's return address stay intact. */
+/* IMP(self, _cmd, ...) becomes Block.invoke(block, self, ...); preserve x2-x8 and SIMD arguments. */
 struct BlockImplementation { void *code; struct Block_layout *block; size_t bytes; struct BlockImplementation *next; };
 static struct BlockImplementation *block_implementations;
 static pthread_mutex_t block_implementation_mutex=PTHREAD_MUTEX_INITIALIZER;

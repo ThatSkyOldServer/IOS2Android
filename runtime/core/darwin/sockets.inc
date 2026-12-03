@@ -1,5 +1,4 @@
-/* BSD/Darwin socket ABI -> Android sockets. Addresses, addrinfo/msghdr, ancillary
- * alignment, flags, timeouts and error numbers follow socket-reference sources. */
+/* Translate Darwin sockaddr layout, flags and error numbers at the ABI boundary. */
 #include <netdb.h>
 #include <poll.h>
 #include <sys/time.h>
@@ -27,8 +26,7 @@ static int socket_errno(int value) {
     }
 }
 static ssize_t socket_result(ssize_t result) { if (result<0) errno=socket_errno(errno); return result; }
-/* _GNU_SOURCE selects Android's separate __gnu_strerror_r alias. Darwin uses
- * the POSIX int-returning symbol, so name that export explicitly. */
+/* Darwin requires POSIX strerror_r; _GNU_SOURCE selects a different Bionic alias. */
 extern int android_posix_strerror_r(int,char *,size_t) __asm__("strerror_r");
 static int socket_strerror_r(int error,char *buffer,size_t size) {
     int native=error;

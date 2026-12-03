@@ -1,5 +1,4 @@
-/* Exact original metallib identities select offline GLSL->SPIR-V candidates.
- * Reflection describes the original AIR ABI, not a newly invented UBO layout. */
+/* Select offline libraries by exact identity; reflection preserves the AIR ABI. */
 struct ShaderMemberSpec { const char *name; uint32_t type,offset,size; };
 struct ShaderArgumentSpec { const char *name; uint32_t kind,index,type,size,alignment,texture_type,access,active,first_member,member_count; };
 struct ShaderAttributeSpec { const char *name; uint32_t index,type,active; };
@@ -17,14 +16,23 @@ struct ShaderSpec {
 struct ShaderLibrarySpec { const char *name; unsigned char sha256[32]; uint32_t size,first_entry,entry_count,source; };
 #include "shaders.h"
 _Static_assert(I2A_SHADER_PACK_VERSION == 2, "Shader pack ABI mismatch");
+#ifndef I2A_SHADER_FRAMEBUFFER_FETCH
+#define I2A_SHADER_FRAMEBUFFER_FETCH 0
+#endif
+#ifndef I2A_SHADER_NAMED_REFERENCES
+#define I2A_SHADER_NAMED_REFERENCES 0
+#endif
+static int metal_framebuffer_fetch_required(void) {
+    return I2A_SHADER_FRAMEBUFFER_FETCH;
+}
 static const unsigned char *guest_spirv_data;
 static _Atomic(char *) shader_cache_directory;
 static AAsset *shader_pack_asset;
 static pthread_once_t shader_pack_once=PTHREAD_ONCE_INIT;
 static void shader_pack_initialize(void){
-    JNIEnv *env=attached_environment("Shader cache");jclass type=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment("Shader cache");jclass type=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,type,"shaderCacheDirectory","(J)Ljava/lang/String;");
-    jstring directory=(*env)->CallObjectMethod(env,activity,method,(jlong)I2A_SHADER_PACK_BYTES);(*env)->DeleteLocalRef(env,type);
+    jstring directory=host_call_object(env,method,(jlong)I2A_SHADER_PACK_BYTES);(*env)->DeleteLocalRef(env,type);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);directory=NULL;}
     if(directory){const char *path=(*env)->GetStringUTFChars(env,directory,NULL);if(path){shader_cache_directory=strdup(path);(*env)->ReleaseStringUTFChars(env,directory,path);}(*env)->DeleteLocalRef(env,directory);}
     if(!I2A_SHADER_PACK_BYTES)return;
@@ -37,10 +45,25 @@ static void shader_pack_initialize(void){
 static const char *shader_cache_root(void){pthread_once(&shader_pack_once,shader_pack_initialize);return shader_cache_directory;}
 static unsigned char *guest_sha256(const void *,uint32_t,unsigned char *);
 struct MetalLibrary { struct MetalResource object; const struct ShaderLibrarySpec *spec; };
-struct MetalFunction { struct MetalResource object; const struct ShaderSpec *spec; VkShaderModule module; Word attributes,arguments; unsigned compute_fallback,requirements; };
+struct MetalFunction { struct MetalResource object; const struct ShaderSpec *spec; VkShaderModule module; Word attributes,arguments; unsigned compute_fallback,requirements,split_safe; };
 struct MetalReflectionNode { Word isa; const void *spec; Word name,children; };
 static struct MetalFunction *metal_function_cache[COUNT(shader_specs)];
 static pthread_mutex_t metal_shader_mutex=PTHREAD_MUTEX_INITIALIZER;
+
+/* Process-local references index this executable's generated shader table. */
+struct ShaderLibraryReference { uint64_t magic; uint32_t index,inverse; };
+#define SHADER_LIBRARY_REFERENCE_MAGIC UINT64_C(0x3146455241324949)
+static size_t __attribute__((unused)) metal_library_reference(const char *name,void *output,size_t capacity) {
+    if (!I2A_SHADER_NAMED_REFERENCES || !name || !output || capacity<sizeof(struct ShaderLibraryReference)) return 0;
+    for (unsigned i=0;i<COUNT(shader_libraries);++i) {
+        const struct ShaderLibrarySpec *spec=&shader_libraries[i];
+        if (!spec->source && spec->entry_count && !strcmp(spec->name,name)) {
+            struct ShaderLibraryReference reference={SHADER_LIBRARY_REFERENCE_MAGIC,i,~i};
+            memcpy(output,&reference,sizeof(reference));return sizeof(reference);
+        }
+    }
+    return 0;
+}
 
 static Word metal_error(Word *error,const char *domain,long code,const char *detail) {
     record_failure(domain,detail);
@@ -61,16 +84,26 @@ static Word metal_library_data(Word device,const char *selector,void *data,Word 
     if (!create_map || !release) stop("Missing libdispatch data mapping",selector);
     const void *bytes=NULL; size_t size=0;
     void *mapped=create_map(data,&bytes,&size);
-    if (!mapped || !bytes || size<4 || size>UINT32_MAX || memcmp(bytes,"MTLB",4)) {
+    if (!mapped || !bytes || size<4 || size>UINT32_MAX) {
         if (mapped) release(mapped);
         return metal_error(error,"MTLLibraryErrorDomain",1,"Invalid original metallib container");
     }
-    unsigned char digest[32]; guest_sha256(bytes,(uint32_t)size,digest);
-    release(mapped);
     const struct ShaderLibrarySpec *spec=NULL;
-    for (unsigned i=0;i<COUNT(shader_libraries);++i)
-        if (!shader_libraries[i].source && shader_libraries[i].size==size && !memcmp(shader_libraries[i].sha256,digest,32)) { spec=&shader_libraries[i]; break; }
-    if (!spec) return metal_error(error,"MTLLibraryErrorDomain",1,"Original metallib hash has no matching translation");
+    if (I2A_SHADER_NAMED_REFERENCES) {
+        if (size==sizeof(struct ShaderLibraryReference)) {
+            struct ShaderLibraryReference reference;memcpy(&reference,bytes,sizeof(reference));
+            if (reference.magic==SHADER_LIBRARY_REFERENCE_MAGIC && reference.inverse==~reference.index && reference.index<COUNT(shader_libraries)) {
+                const struct ShaderLibrarySpec *candidate=&shader_libraries[reference.index];
+                if (!candidate->source) spec=candidate;
+            }
+        }
+    } else if (!memcmp(bytes,"MTLB",4)) {
+        unsigned char digest[32]; guest_sha256(bytes,(uint32_t)size,digest);
+        for (unsigned i=0;i<COUNT(shader_libraries);++i)
+            if (!shader_libraries[i].source && shader_libraries[i].size==size && !memcmp(shader_libraries[i].sha256,digest,32)) { spec=&shader_libraries[i]; break; }
+    }
+    release(mapped);
+    if (!spec) return metal_error(error,"MTLLibraryErrorDomain",1,I2A_SHADER_NAMED_REFERENCES ? "Invalid offline shader library reference" : "Original metallib hash has no matching translation");
     if (!spec->entry_count) {
         char reason[256]; snprintf(reason,sizeof(reason),"Portable translation still required for %s",spec->name);
         return metal_error(error,"MTLLibraryErrorDomain",1,reason);
@@ -79,7 +112,7 @@ static Word metal_library_data(Word device,const char *selector,void *data,Word 
     if (!library) return metal_error(error,"MTLLibraryErrorDomain",1,"Cannot allocate library object");
     library->object=(struct MetalResource){.isa=external_class("_OBJC_CLASS_$_I2AMetalLibrary"),.device=device};
     library->spec=spec;
-    LOG_LIMITED(32,"Original Metal library matched: %s (%u bytes)",spec->name,spec->size);
+    LOG_LIMITED(32,"Offline shader library selected: %s (%s)",spec->name,I2A_SHADER_NAMED_REFERENCES ? "direct reference" : "original hash");
     return (Word)library;
 }
 static Word metal_library_source(Word device,const char *selector,Word source,Word options,Word *error) {
@@ -138,6 +171,22 @@ static void metal_function_reflection(struct MetalFunction *function) {
     function->arguments=new_array(external_class("_OBJC_CLASS_$_NSArray"),"Metal arguments",items,spec->argument_count);
     free(items);
 }
+#if I2A_SHADER_FRAMEBUFFER_FETCH
+static int metal_shader_split_safe(const uint32_t *words,size_t bytes) {
+    if(bytes<20 || bytes%4 || words[0]!=0x07230203)return 0;
+    unsigned flags=1;
+    for(size_t i=5;i<bytes/4;){
+        unsigned size=words[i]>>16,opcode=words[i]&65535;
+        if(!size || size>bytes/4-i)return 0;
+        /* Reject decomposition when draw-local builtins would change. */
+        unsigned decoration=opcode==71 && size>=4 ? words[i+2] : opcode==72 && size>=5 ? words[i+3] : UINT_MAX;
+        if(decoration==11){unsigned builtin=words[i+size-1];if(builtin==7 || builtin==4424 || builtin==4425 || builtin==4426)return 0;}
+        if(decoration==14)flags|=2;
+        i+=size;
+    }
+    return flags;
+}
+#endif
 static Word metal_library_function(struct MetalLibrary *library,const char *selector,Word name) {
     const char *entry=string_bytes(name,selector);
     const struct ShaderSpec *spec=NULL;
@@ -179,6 +228,14 @@ static Word metal_library_function(struct MetalLibrary *library,const char *sele
             VkShaderModuleCreateInfo info={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=spec->spirv_size,
                 .pCode=(const uint32_t *)(guest_spirv_data+spec->spirv_offset)};
             if (compute_fallback) { info.codeSize=spec->fallback_size; info.pCode=(const uint32_t *)(guest_spirv_data+spec->fallback_offset); }
+#if I2A_SHADER_FRAMEBUFFER_FETCH
+            unsigned guest_writes=requirements&METAL_SHADER_STORAGE_WRITES;
+#if I2A_DEVELOPMENT && I2A_SHADER_DIAGNOSTIC_COUNT
+            /* Diagnostic repetition is safe only when the reserved counter is the sole storage output. */
+            if(requirements&METAL_SHADER_DIAGNOSTIC_ONLY_WRITES)guest_writes=0;
+#endif
+            function->split_safe=spec->stage==1 && guest_writes ? 0 : metal_shader_split_safe(info.pCode,info.codeSize);
+#endif
             PFN_vkCreateShaderModule create=(PFN_vkCreateShaderModule)vulkan.get_device_proc(vulkan.device,"vkCreateShaderModule");
             VkResult result=create(vulkan.device,&info,NULL,&function->module);
             if (result!=VK_SUCCESS) { LOG("Vulkan shader module failed: %s result=%d",spec->name,result); free(function); function=NULL; }

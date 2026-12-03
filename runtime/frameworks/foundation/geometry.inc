@@ -10,11 +10,12 @@ static struct GuestTransform3D transform3d_concat(struct GuestTransform3D a,stru
         for (unsigned k=0;k<4;++k) result.m[row*4+column]+=a.m[row*4+k]*b.m[k*4+column];
     return result;
 }
-static double ca_current_time(void) { return absolute_time()*1e-9; }
+static double ca_current_time(void) { return ui_animation_now(); }
 static Word color_space_device_rgb(void) { return (Word)&device_rgb_space; }
 static Word color_space_device_gray(void) { return (Word)&device_gray_space; }
 static void color_space_release(Word space) { if (space && space!=(Word)&device_rgb_space && space!=(Word)&device_gray_space) stop("Unsupported color space","CGColorSpaceRelease"); }
 static const double *color_components(Word color) {
+    color=ui_color_resolved(color,0);
     if (!color || read_word(color)!=external_class("_OBJC_CLASS_$_UIColor")) stop("Unsupported color representation","CGColorGetComponents");
     _Static_assert(offsetof(struct UIKitColor,red)==8 && offsetof(struct UIKitColor,alpha)==32,"RGBA CGFloat storage");
     struct UIKitColor *value=(void *)color;return value->pattern ? &value->alpha : &value->red;
@@ -317,7 +318,7 @@ static Word image_context_image(void) {
     struct DrawingContext *c=drawing_context; if (!c || !c->size.width || !c->size.height) return 0;
     if (c->cached && c->cached_count==c->buffer.count) return c->cached;
     JNIEnv *env=attached_environment("Image context render"); static jmethodID method;
-    if (!method) { jclass cls=(*env)->GetObjectClass(env,activity); method=(*env)->GetMethodID(env,cls,"renderGuestImage","(IIDZ[D[[B)[B"); (*env)->DeleteLocalRef(env,cls); }
+    if (!method) { jclass cls=host_class_local(env); method=(*env)->GetMethodID(env,cls,"renderGuestImage","(IIDZ[D[[B)[B"); (*env)->DeleteLocalRef(env,cls); }
     jdoubleArray commands=(*env)->NewDoubleArray(env,c->buffer.count); jclass array=(*env)->FindClass(env,"[B"); jobjectArray images=(*env)->NewObjectArray(env,c->image_count,array,NULL); (*env)->DeleteLocalRef(env,array);
     if (!commands || !images) stop("Allocation failed","Image context JNI");
     if (c->buffer.count) (*env)->SetDoubleArrayRegion(env,commands,0,c->buffer.count,c->buffer.values);
@@ -326,7 +327,7 @@ static Word image_context_image(void) {
         jbyteArray bytes=(*env)->NewByteArray(env,data->content[0]); if (!bytes) stop("Allocation failed","Image context source");
         (*env)->SetByteArrayRegion(env,bytes,0,data->content[0],(void *)data_buffer(data)); (*env)->SetObjectArrayElement(env,images,i,bytes); (*env)->DeleteLocalRef(env,bytes);
     }
-    jbyteArray bytes=(*env)->CallObjectMethod(env,activity,method,(jint)ceil(c->size.width*c->scale),(jint)ceil(c->size.height*c->scale),(jdouble)c->scale,(jboolean)c->opaque,commands,images);
+    jbyteArray bytes=host_call_object(env,method,(jint)ceil(c->size.width*c->scale),(jint)ceil(c->size.height*c->scale),(jdouble)c->scale,(jboolean)c->opaque,commands,images);
     (*env)->DeleteLocalRef(env,commands); (*env)->DeleteLocalRef(env,images);
     Word data=drawing_data_from_java(env,bytes,"Image context render"); Word image=image_from_data(external_class("_OBJC_CLASS_$_UIImage"),"Image context",(void *)data);
     if (image) { named_image_state(image)->scale=c->scale; c->cached=image; c->cached_count=c->buffer.count; } return image;
@@ -334,18 +335,18 @@ static Word image_context_image(void) {
 static Word image_data_convert(Word object,double quality,int jpeg) {
     struct HostObject *data=(void *)object; if (!data || data->content[0]>INT_MAX) return 0;
     JNIEnv *env=attached_environment("Image representation"); static jmethodID method;
-    if (!method) { jclass cls=(*env)->GetObjectClass(env,activity); method=(*env)->GetMethodID(env,cls,"convertGuestImage","([BZI)[B"); (*env)->DeleteLocalRef(env,cls); }
+    if (!method) { jclass cls=host_class_local(env); method=(*env)->GetMethodID(env,cls,"convertGuestImage","([BZI)[B"); (*env)->DeleteLocalRef(env,cls); }
     jbyteArray input=(*env)->NewByteArray(env,data->content[0]); if (!input) stop("Allocation failed","Image representation");
     (*env)->SetByteArrayRegion(env,input,0,data->content[0],(void *)data_buffer(data));
-    jbyteArray output=(*env)->CallObjectMethod(env,activity,method,input,(jboolean)jpeg,(jint)lround(fmax(0,fmin(1,quality))*100)); (*env)->DeleteLocalRef(env,input);
+    jbyteArray output=host_call_object(env,method,input,(jboolean)jpeg,(jint)lround(fmax(0,fmin(1,quality))*100)); (*env)->DeleteLocalRef(env,input);
     return drawing_data_from_java(env,output,"Image representation");
 }
 static Word image_data_normalize(Word object) { return image_data_convert(object,1,0); }
 static Word image_jpeg(Word object,double quality) { return object ? image_data_convert(image_png((void *)object),quality,1) : 0; }
 static Word drawing_font_create(Word name) {
     if (!name) return 0; JNIEnv *env=attached_environment("Font tables"); static jmethodID method;
-    if (!method) { jclass cls=(*env)->GetObjectClass(env,activity); method=(*env)->GetMethodID(env,cls,"guestFontBytes","(Ljava/lang/String;)[B"); (*env)->DeleteLocalRef(env,cls); }
-    jstring text=http_java_string(env,name); jbyteArray bytes=(*env)->CallObjectMethod(env,activity,method,text); (*env)->DeleteLocalRef(env,text);
+    if (!method) { jclass cls=host_class_local(env); method=(*env)->GetMethodID(env,cls,"guestFontBytes","(Ljava/lang/String;)[B"); (*env)->DeleteLocalRef(env,cls); }
+    jstring text=http_java_string(env,name); jbyteArray bytes=host_call_object(env,method,text); (*env)->DeleteLocalRef(env,text);
     Word data=drawing_data_from_java(env,bytes,"Font tables"); if (!data) return 0;
     struct DrawingFont *font=calloc(1,sizeof(*font)); if (!font) stop("Allocation failed","CGFont"); font->tag=(Word)&drawing_font_tag; font->references=1; font->data=data; return (Word)font;
 }

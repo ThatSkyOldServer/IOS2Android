@@ -1,5 +1,16 @@
  
  
+static Word dictionary_file_attribute(Word self,const char *selector) {
+    const char *key=!strcmp(selector,"fileSize") ? "NSFileSize" :
+        !strcmp(selector,"fileCreationDate") ? "NSFileCreationDate" : "NSFileModificationDate";
+    Method get=find_implementation(self,"objectForKey:");
+    if (!get) stop("Missing dictionary lookup",selector);
+    Word value=get(self,"objectForKey:",copy_string(key),0,0,0);
+    if (strcmp(selector,"fileSize") || !value) return value;
+    Method number=find_implementation(value,"unsignedLongLongValue");
+    if (!number) stop("Invalid file size attribute",selector);
+    return number(value,"unsignedLongLongValue",0,0,0,0);
+}
 static Word predicate_regex_create(Word,const char *,Word,unsigned);
 static Word predicate_regex_evaluate(struct HostObject *,const char *,Word);
 __attribute__((used,noinline)) static Word collection_predicate_format(Word cls,const char *selector,Word format,const Word *arguments) {
@@ -82,7 +93,7 @@ static Word collection_filter(struct Sequence *self,const char *selector,Word pr
     Method evaluate=find_implementation(predicate,"evaluateWithObject:");
     if (!evaluate) stop("Missing predicate evaluator",selector);
     Word mutation=self->mutation;
-    struct Sequence *result=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));
+    struct Sequence *result=(void *)new_array_storage(external_class("_OBJC_CLASS_$_NSArray"),selector,NULL,0,self->owns_items);
     for (size_t i=0;i<self->count;++i) {
         Word object=self->items[i];
         if (evaluate(predicate,"evaluateWithObject:",object,0,0,0)) sequence_add(result,selector,object);
@@ -92,13 +103,12 @@ static Word collection_filter(struct Sequence *self,const char *selector,Word pr
 }
 static void collection_filter_mutable(struct Sequence *self,const char *selector,Word predicate) {
     struct Sequence *result=(void *)collection_filter(self,selector,predicate);
-    free(self->items); self->items=result->items; self->count=result->count; self->capacity=result->capacity;
-    ++self->mutation; free(result);
+    sequence_take_contents(self,result);
 }
 static Word collection_init_array(Word self,const char *selector,struct Sequence *source) {
     Word result=sequence_from_array(read_word(self),selector,source);
     struct Sequence *old=(void *)self;
-    free(old->items); free(old);
+    sequence_destroy(old);
     return result;
 }
 
@@ -108,18 +118,19 @@ static Word collection_one(Word cls,const char *selector,Word object) {
 }
 
 static void collection_add_array(struct Sequence *self,const char *selector,struct Sequence *source) {
-    if (!source) return;
-    size_t count=source->count;
-    if (count>SIZE_MAX-self->count) stop("Collection too large",selector);
-    sequence_reserve(self,self->count+count,selector);
-    for (size_t index=0;index<count;++index) sequence_add(self,selector,source->items[index]);
+    if(!source)return;
+    struct Sequence *snapshot=(void *)sequence_from_array(external_class("_OBJC_CLASS_$_NSArray"),selector,source);
+    if(snapshot->count>SIZE_MAX-self->count)stop("Collection too large",selector);
+    for(size_t i=0;i<snapshot->count;++i)sequence_add(self,selector,snapshot->items[i]);
+    sequence_destroy(snapshot);
 }
 
 static void collection_remove_array(struct Sequence *self,const char *selector,struct Sequence *source) {
     if (!source) stop("Nil removal array",selector);
     if (self==source) { sequence_clear(self); return; }
+    struct Sequence *source_snapshot=(void *)sequence_from_array(external_class("_OBJC_CLASS_$_NSArray"),selector,source);source=source_snapshot;
     Word mutation=self->mutation,source_mutation=source->mutation;
-    size_t retained=0;
+    struct Sequence *retained=(void *)new_array_storage(self->isa,selector,NULL,0,self->owns_items);
     for (size_t index=0;index<self->count;++index) {
         Word value=self->items[index];
         int remove=0;
@@ -128,9 +139,10 @@ static void collection_remove_array(struct Sequence *self,const char *selector,s
             if (self->mutation!=mutation || source->mutation!=source_mutation) stop("Collection mutated during comparison",selector);
             if (remove) break;
         }
-        if (!remove) self->items[retained++]=value;
+        if (!remove) sequence_add(retained,selector,value);
+        if (self->mutation!=mutation || source->mutation!=source_mutation) stop("Collection mutated during ownership",selector);
     }
-    if (retained!=self->count) { self->count=retained; ++self->mutation; }
+    sequence_take_contents(self,retained);sequence_destroy(source_snapshot);
 }
 
 static Word collection_from_set(Word cls,const char *selector,struct Sequence *source) {
@@ -140,16 +152,16 @@ static Word collection_from_set(Word cls,const char *selector,struct Sequence *s
 static Word collection_init_set(Word self,const char *selector,struct Sequence *source) {
     Word result=collection_from_set(read_word(self),selector,source);
     struct Sequence *old=(void *)self;
-    free(old->items); free(old);
+    sequence_destroy(old);
     return result;
 }
 
 static void collection_set_contents(struct Sequence *self,const char *selector,struct Sequence *source) {
-    if (!source) stop("Nil collection",selector);
-    if (self==source) return;
+    if(!source)stop("Nil collection",selector);if(self==source)return;
+    Word mutation=self->mutation;
     struct Sequence *replacement=(void *)sequence_from_array(self->isa,selector,source);
-    free(self->items); self->items=replacement->items; self->count=replacement->count; self->capacity=replacement->capacity;
-    ++self->mutation; free(replacement);
+    if(self->mutation!=mutation){sequence_destroy(replacement);stop("Collection changed during replacement",selector);}
+    sequence_take_contents(self,replacement);
 }
 
 static Word collection_subarray(struct Sequence *self,const char *selector,struct GuestRange range) {
@@ -159,20 +171,29 @@ static Word collection_subarray(struct Sequence *self,const char *selector,struc
 
 static void collection_remove_range(struct Sequence *self,const char *selector,struct GuestRange range) {
     check_range(range,self->count,selector);
+    Word *removed=range.length && self->owns_items ? malloc(range.length*sizeof(Word)) : NULL;
+    if(range.length && self->owns_items && !removed)stop("Allocation failed",selector);
+    if(removed)memcpy(removed,self->items+range.location,range.length*sizeof(Word));
     memmove(self->items+range.location,self->items+range.location+range.length,(self->count-range.location-range.length)*sizeof(Word));
     self->count-=range.length; ++self->mutation;
+    if(removed){for(size_t i=0;i<range.length;++i)sequence_item_reference(removed[i],"release");free(removed);}
 }
 
 static void collection_replace(struct Sequence *self,const char *selector,size_t index,Word value) {
     if (!value || index>=self->count) stop("Invalid array replacement",selector);
-    self->items[index]=value; ++self->mutation;
+    Word mutation=self->mutation,held=self->owns_items ? sequence_item_reference(value,"retain") : value;
+    if(self->mutation!=mutation){if(self->owns_items)sequence_item_reference(held,"release");stop("Collection changed during replacement",selector);}
+    Word old=self->items[index];self->items[index]=held; ++self->mutation;
+    if(self->owns_items)sequence_item_reference(old,"release");
 }
 
 static void dictionary_remove(struct GuestMap *self,const char *selector,Word key) {
     size_t index=map_index(self,key);
     if (index==self->count) return;
+    struct MapEntry previous=self->entries[index];
     memmove(self->entries+index,self->entries+index+1,(self->count-index-1)*sizeof(*self->entries));
     --self->count; ++self->mutation;
+    dictionary_reference(previous.key,"release"); dictionary_reference(previous.value,"release");
 }
 
 static void dictionary_subscript(struct GuestMap *self,const char *selector,Word value,Word key) {
@@ -188,21 +209,28 @@ static Word dictionary_from_dictionary(Word cls,const char *selector,struct Gues
 
 static Word dictionary_init_dictionary(Word self,const char *selector,struct GuestMap *source) {
     Word result=dictionary_from_dictionary(read_word(self),selector,source);
-    struct GuestMap *old=(void *)self;
-    free(old->entries); free(old);
+    map_destroy((void *)self);
     return result;
 }
 
 static void dictionary_merge(struct GuestMap *self,const char *selector,struct GuestMap *source) {
     if (self==source) return;
-    for (size_t i=0;i<source->count;++i) map_set(self,selector,source->entries[i].value,source->entries[i].key);
+    struct GuestMap *copy=(void *)map_copy(source,"copy");
+    for (size_t i=0;i<copy->count;++i) map_set(self,selector,copy->entries[i].value,copy->entries[i].key);
+    map_destroy(copy);
 }
 
-static void dictionary_clear(struct GuestMap *self) { self->count=0; ++self->mutation; }
+static void dictionary_clear(struct GuestMap *self) { map_clear(self); }
 
 static Word dictionary_values(struct GuestMap *self,const char *selector) {
     struct Sequence *result=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));
-    for (size_t i=0;i<self->count;++i) sequence_add(result,selector,self->entries[i].value);
+    Word mutation=self->mutation;
+    for (size_t i=0;i<self->count;++i) {
+        Word value=self->entries[i].value;
+        if (self->mutation!=mutation) stop("Dictionary changed during value snapshot",selector);
+        sequence_add(result,selector,value);
+        if (self->mutation!=mutation) stop("Dictionary changed during value snapshot",selector);
+    }
     return (Word)result;
 }
 
@@ -220,18 +248,22 @@ static Word perform_selector(Word self,const char *selector,const char *action,W
 
 static Word data_empty(Word cls) { return data_with_bytes(cls,"data",NULL,0); }
 static Word data_subrange(struct HostObject *self,const char *selector,struct GuestRange range) {
-    check_range(range,self->content[0],selector);
-    return data_with_bytes(external_class("_OBJC_CLASS_$_NSData"),selector,(char *)data_buffer(self)+range.location,range.length);
+    struct DataView view=data_view((Word)self,selector);
+    check_range(range,view.length,selector);
+    return data_with_bytes(external_class("_OBJC_CLASS_$_NSData"),selector,range.length ? view.bytes+range.location : NULL,range.length);
 }
 static void data_get_range(struct HostObject *self,const char *selector,void *output,struct GuestRange range) {
-    check_range(range,self->content[0],selector);
-    if (range.length) memcpy(output,(char *)data_buffer(self)+range.location,range.length);
+    struct DataView view=data_view((Word)self,selector);
+    check_range(range,view.length,selector);
+    if (range.length) memcpy(output,view.bytes+range.location,range.length);
 }
 static void data_get_length(struct HostObject *self,const char *selector,void *output,size_t length) {
     data_get_range(self,selector,output,(struct GuestRange){0,length});
 }
 static Word data_equal(struct HostObject *self,const char *selector,struct HostObject *other) {
-    return other && self->content[0]==other->content[0] && !memcmp((void *)data_buffer(self),(void *)data_buffer(other),self->content[0]);
+    if (!other) return 0;
+    struct DataView a=data_view((Word)self,selector),b=data_view((Word)other,selector);
+    return a.length==b.length && (!a.length || !memcmp(a.bytes,b.bytes,a.length));
 }
 
 static void dictionary_enumerate_block(struct GuestMap *self,const char *selector,Word block) {
@@ -278,14 +310,15 @@ static void collection_set_intersection(struct Sequence *self,const char *select
     if (self==other) return;
     if (!other) { sequence_clear(self); return; }
     Word mutation=self->mutation,other_mutation=other->mutation;
-    size_t retained=0;
+    struct Sequence *retained=(void *)new_array_storage(self->isa,selector,NULL,0,self->owns_items);
     for (size_t index=0;index<self->count;++index) {
         Word value=self->items[index];
         int keep=sequence_contains(other,selector,value);
         if (self->mutation!=mutation || other->mutation!=other_mutation) stop("Collection mutated during comparison",selector);
-        if (keep) self->items[retained++]=value;
+        if (keep) sequence_add(retained,selector,value);
+        if (self->mutation!=mutation || other->mutation!=other_mutation) stop("Collection mutated during ownership",selector);
     }
-    if (retained!=self->count) { self->count=retained; ++self->mutation; }
+    sequence_take_contents(self,retained);
 }
 static Word array_index_block(struct Sequence *self,const char *selector,Word block) {
     if (!block) stop("Nil predicate block",selector);
@@ -351,7 +384,7 @@ static Word index_set_range(Word cls,const char *selector,struct GuestRange rang
 static Word index_set_single(Word cls,const char *selector,Word index) { return index_set_range(cls,selector,(struct GuestRange){index,1}); }
 static Word index_set_init_range(Word object,const char *selector,struct GuestRange range) {
     Word result=index_set_range(read_word(object),selector,range);
-    struct Sequence *old=(void *)object; free(old->items); free(old); return result;
+    struct Sequence *old=(void *)object; sequence_destroy(old); return result;
 }
 static Word index_set_init_single(Word object,const char *selector,Word index) { return index_set_init_range(object,selector,(struct GuestRange){index,1}); }
 static Word index_set_contains_range(struct Sequence *self,const char *selector,struct GuestRange range) {
@@ -419,8 +452,7 @@ static void array_sort_selector(struct Sequence *self,const char *selector,const
     Word mutation=self->mutation;
     struct Sequence *sorted=(void *)sorted_array(self,selector,comparison);
     if (self->mutation!=mutation) stop("Collection mutated during sorting",selector);
-    free(self->items); self->items=sorted->items; self->count=sorted->count; self->capacity=sorted->capacity;
-    ++self->mutation; free(sorted);
+    sequence_take_contents(self,sorted);
 }
 static Word key_value(Word,const char *,Word);
 static Word sort_descriptor_init(struct HostObject *self,const char *selector,Word key,Word ascending,const char *comparison) {
@@ -495,9 +527,10 @@ static void array_remove_last(struct Sequence *self,const char *selector) {
     if (self->count) sequence_remove_at(self,selector,self->count-1);
 }
 static void data_enumerate_block(struct HostObject *self,const char *selector,Word block) {
+    struct DataView view=data_view((Word)self,selector);
     void (*invoke)(Word,const void *,struct GuestRange,unsigned char *)=(void *)read_word(block+16);
     unsigned char done=0;
-    invoke(block,(void *)data_buffer(self),(struct GuestRange){0,self->content[0]},&done);
+    invoke(block,view.bytes,(struct GuestRange){0,view.length},&done);
 }
 
 static Method collections_method(Word object,const char *selector,const char *receiver,int class_receiver) {
@@ -597,7 +630,9 @@ static Method collections_method(Word object,const char *selector,const char *re
             if (!strcmp(selector,"dictionaryWithCapacity:")) return (Method)empty_map;
             if (!strcmp(selector,"dictionaryWithObject:forKey:")) return (Method)dictionary_one;
         } else {
+            if (!strcmp(selector,"dealloc") && host_dictionary_layout(object)) return (Method)map_destroy;
             if (!strcmp(selector,"hash")) return (Method)map_count;
+            if (!strcmp(selector,"fileSize") || !strcmp(selector,"fileCreationDate") || !strcmp(selector,"fileModificationDate")) return (Method)dictionary_file_attribute;
             if (!strcmp(selector,"initWithDictionary:")) return (Method)dictionary_init_dictionary;
             if (!strcmp(selector,"allValues")) return (Method)dictionary_values;
             if (!strcmp(selector,"enumerateKeysAndObjectsUsingBlock:")) return (Method)dictionary_enumerate_block;

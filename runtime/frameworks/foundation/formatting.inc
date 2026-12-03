@@ -36,8 +36,8 @@ __attribute__((used,noinline)) static Word collection_variadic_arguments(Word ob
         } else sequence_add((void *)result,selector,value);
         value=*remaining++;
     }
-    if (initialize) free((void *)object);
-    return result;
+    if (initialize) { if (dictionary) map_destroy((void *)object); else sequence_destroy((void *)object); }
+    return initialize ? result : metal_object_autorelease(result);
 }
 __attribute__((naked)) static void darwin_collection_variadic(void) { __asm__ volatile("mov x3,sp\n b collection_variadic_arguments"); }
 __attribute__((used,noinline)) static Word variable_binding_arguments(Word names,Word first_value,const Word *values) {

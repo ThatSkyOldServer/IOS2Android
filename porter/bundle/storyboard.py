@@ -38,10 +38,10 @@ def controller_catalogue(source, prefix):
                     controller = objects[fields['UIDestination']]
                     break
             if controller is None:
-                raise ValueError(f'Unrepresented storyboard controller {path}: {identifier}')
+                # Resolve the top-level UIViewController by runtime inheritance.
+                scenes[identifier] = {'identifier': identifier}
+                continue
             controller_class, fields = controller
-            if controller_class != 'UIClassSwapper' and not controller_class.endswith('Controller'):
-                raise ValueError(f'Unsupported controller archive class {controller_class} in {path}')
             scene = {'class': text(fields['UIClassName']) if controller_class == 'UIClassSwapper' else controller_class,
                      'base': text(fields['UIOriginalClassName']) if controller_class == 'UIClassSwapper' else controller_class,
                      'identifier': identifier, 'nib': text(fields['UINibName']) if 'UINibName' in fields else ''}
@@ -53,8 +53,8 @@ def controller_catalogue(source, prefix):
             try:
                 _, _, graph = archived_scene(source, folder, name)
                 scene['viewGraph'] = json.dumps(graph, separators=(',', ':'))
-            except (KeyError, ValueError):
-                pass
+            except (KeyError, ValueError) as error:
+                scene['viewGraphError'] = str(error)
             scenes[identifier] = scene
         catalogue[folder[len(prefix):].rstrip('/')] = scenes
     return catalogue
@@ -102,7 +102,7 @@ def archived_scene(source, folder, filename):
         for cls, attributes in objects:
             if cls == 'UIRuntimeOutletConnection' and string(objects, attributes['UILabel']) == name:
                 return objects[attributes['UIDestination']]
-        raise ValueError(f'Missing {name} outlet in {filename}')
+        return None
 
     def string(objects, index):
         cls, values = objects[index]
@@ -111,12 +111,19 @@ def archived_scene(source, folder, filename):
         return values['NS.bytes'].decode('utf8')
 
     objects = load(filename)
-    cls, values = outlet(objects, 'sceneViewController')
-    if cls != 'UIClassSwapper' and not cls.endswith('Controller'):
-        raise ValueError(f'Unsupported scene controller {cls}')
+    controller = outlet(objects, 'sceneViewController')
+    if controller is None:
+        candidates = [obj for obj in objects if 'UIView' in obj[1] or 'UINibName' in obj[1]]
+        if len(candidates) != 1:
+            raise ValueError(f'Cannot identify a unique controller in {filename}')
+        controller = candidates[0]
+    cls, values = controller
     controller_class = cls
     view_objects = load(string(objects, values['UINibName'])) if 'UINibName' in values else objects
-    view_class, root = outlet(view_objects, 'view') if 'UIView' not in values or view_objects is not objects else view_objects[values['UIView']]
+    view = view_objects[values['UIView']] if 'UIView' in values and view_objects is objects else outlet(view_objects, 'view')
+    if view is None:
+        raise ValueError(f'Missing view outlet in {filename}')
+    view_class, root = view
     root_index = next(index for index, (_, value) in enumerate(view_objects) if value is root)
     nodes, mapping, constraints = [], {}, []
 
@@ -140,8 +147,8 @@ def archived_scene(source, folder, filename):
         cls, fields = view_objects[index]
         actual=string(view_objects,fields['UIClassName']) if cls=='UIClassSwapper' else cls
         base=string(view_objects,fields['UIOriginalClassName']) if cls=='UIClassSwapper' else cls
-        if base not in ('UIView', 'UIImageView', 'UILabel', '_UILayoutGuide', 'UILayoutGuide'):
-            raise ValueError(f'Unsupported startup view class {cls}')
+        if base not in ('UIView', 'UIImageView', 'UILabel', 'UIProgressView', '_UILayoutGuide', 'UILayoutGuide'):
+            raise ValueError(f'Unsupported archived view class {actual} (base {base})')
         local = len(nodes)
         mapping[index] = local
         bounds = fields.get('UIBounds', [0, 0, 0, 0])
@@ -163,6 +170,11 @@ def archived_scene(source, folder, filename):
             nodes[-1]['textColor']=colour(fields.get('UITextColor'))
             nodes[-1]['alignment']=fields.get('UITextAlignment',0)
             nodes[-1]['lines']=fields.get('UINumberOfLines',1)
+        if base=='UIProgressView':
+            nodes[-1]['progress']=fields.get('UIProgress',0)
+            nodes[-1]['progressStyle']=fields.get('UIProgressViewStyle',0)
+            nodes[-1]['progressTint']=colour(fields.get('UIProgressProgressTintColor'))
+            nodes[-1]['trackTint']=colour(fields.get('UIProgressTrackTintColor'))
         for child in view_objects[fields['UISubviews']][1]['_items'] if 'UISubviews' in fields else []:
             visit(child, local)
 
@@ -186,7 +198,7 @@ def archived_scene(source, folder, filename):
     return string(objects, values['UIClassName']) if controller_class == 'UIClassSwapper' else controller_class, nodes[0]['class'], {'views': nodes, 'constraints': constraints}
 
 
-def scene_layout(scene):
+def scene_layout(scene, *, _prefer_relative_sizes=False):
     count = len(scene['views']) * 4
     basis = [None] * count
 
@@ -200,7 +212,7 @@ def scene_layout(scene):
                 return
             row = [value - factor * pivot for value, pivot in zip(row, basis[index])]
         if required and any(abs(value) > 1e-5 for value in row[count:]):
-            raise ValueError('Conflicting required launch constraints')
+            return row[count:]
 
     def attribute(row, item, kind, factor):
         if item < 0:
@@ -229,14 +241,24 @@ def scene_layout(scene):
         if index >= 2:
             row[count + index - 2] = 1
         insert(row, True)
-    for constraint in sorted(scene['constraints'], key=lambda item: -item['priority']):
+    def fixed_size(constraint):
+        return constraint['second'] < 0 and constraint['attribute'] in (7, 8)
+
+    constraints = sorted(scene['constraints'], key=lambda item: (-item['priority'], fixed_size(item))) if _prefer_relative_sizes else sorted(scene['constraints'], key=lambda item: -item['priority'])
+    for constraint in constraints:
         if constraint['relation']:
             raise ValueError('Unsupported launch constraint relation')
         row = [0.] * (count + 3)
         row[-1] = constraint['constant']
         attribute(row, constraint['first'], constraint['attribute'], 1)
         attribute(row, constraint['second'], constraint['otherAttribute'], -constraint['multiplier'])
-        insert(row, constraint['priority'] == 1000)
+        residual = insert(row, constraint['priority'] == 1000 and not (_prefer_relative_sizes and fixed_size(constraint)))
+        if residual is not None:
+            if not _prefer_relative_sizes and any(abs(value) > 1e-5 for value in residual[:2]):
+                # Resolve window-relative constraints before conflicting fixed archive sizes.
+                print('Launch layout: resolving fixed sizes against container constraints')
+                return scene_layout(scene, _prefer_relative_sizes=True)
+            raise ValueError('Conflicting required launch constraints')
     for item, view in enumerate(scene['views']):
         for index, value in enumerate(view['frame']):
             row = [0.] * (count + 3)

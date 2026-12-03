@@ -26,7 +26,6 @@ public final class NotificationScheduler {
     private static final Object lock = new Object();
 
     static void attach(Delivery callback) { delivery = new WeakReference<>(callback); }
-    static void detach(Delivery callback) { if (delivery.get() == callback) delivery.clear(); }
     static boolean enabled(Context context) {
         return manager(context).areNotificationsEnabled() && (Build.VERSION.SDK_INT < 33 ||
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED);

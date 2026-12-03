@@ -51,8 +51,7 @@ public final class CrashLog {
 
     public static synchronized void attach(java.util.function.ToIntFunction<String> nativeAttach) {
         if (!attached && file != null) {
-            // Native libraries belong to the payload's ClassLoader in protected
-            // builds. The caller supplies a method owned by that same loader.
+            // The callback must belong to the native library's ClassLoader.
             int error = nativeAttach.applyAsInt(file.getAbsolutePath());
             if (error == 0) attached = true;
             else record("Native crash recorder unavailable: errno=" + error, null);
@@ -72,8 +71,7 @@ public final class CrashLog {
             } else {
                 for (StackTraceElement frame : Thread.currentThread().getStackTrace()) text.append("    at ").append(frame).append('\n');
             }
-            // Each event is a single append, independent of native writes and
-            // without a Java monitor that a crashing thread could hold.
+            // Append once without a monitor that a crashing thread could hold.
             try (FileOutputStream output = new FileOutputStream(target, true)) {
                 output.write(text.toString().getBytes(StandardCharsets.UTF_8));
                 output.getFD().sync();

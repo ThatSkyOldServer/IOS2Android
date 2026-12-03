@@ -28,7 +28,11 @@ static Word game_center_authentication_handler(struct HostObject *player) { retu
 static Word store_queue(Word cls) {
     pthread_mutex_lock(&store_payment_mutex);
     payment_queue.isa=cls;
-    if (!payment_observers) payment_observers=sequence_empty(external_class("_OBJC_CLASS_$_NSMutableSet"));
+    if (!payment_observers) {
+        payment_observers=sequence_empty(external_class("_OBJC_CLASS_$_NSMutableSet"));
+        /* Release observer snapshots outside store_payment_mutex. */
+        ((struct Sequence *)payment_observers)->owns_items=0;
+    }
     pthread_mutex_unlock(&store_payment_mutex);
     return (Word)&payment_queue;
 }
@@ -117,9 +121,9 @@ static void store_queue_deliver(void *context) {
         if (callback) callback(observer,selector,(Word)&payment_queue,(Word)transactions,0,0);
     }
     for (size_t i=0;i<observers->count;++i) metal_object_release(observers->items[i]);
-    free(observers->items); free(observers);
-    if (!transactions->count) { free(transactions->items); free(transactions); }
-    free(delivery->transactions->items); free(delivery->transactions); free(delivery);
+    sequence_destroy(observers);
+    if (!transactions->count) sequence_destroy(transactions);
+    sequence_destroy(delivery->transactions); free(delivery);
 }
 static struct StoreQueueDelivery *store_replay_observer(Word observer) {
     struct StoreQueueDelivery *delivery=calloc(1,sizeof(*delivery)); if (!delivery) stop("Allocation failed","SKPaymentQueue");
@@ -129,7 +133,7 @@ static struct StoreQueueDelivery *store_replay_observer(Word observer) {
         if (transaction->announced) sequence_add(delivery->transactions,"SKPaymentQueue",(Word)transaction);
     }
     if (delivery->transactions->count) return delivery;
-    free(delivery->transactions); free(delivery); return NULL;
+    sequence_destroy(delivery->transactions); free(delivery); return NULL;
 }
 static void store_add_payment(Word self,const char *selector,Word object) {
     if (!object || !class_inherits(read_word(object),external_class("_OBJC_CLASS_$_SKPayment"))) stop("Invalid StoreKit payment",selector);
@@ -170,7 +174,7 @@ static void store_restore_deliver(void *context) {
         if(callback)callback(observer,selector,delivery->queue,delivery->error,0,0);
         metal_object_release(observer);
     }
-    free(delivery->observers->items);free(delivery->observers);free(delivery);
+    sequence_destroy(delivery->observers);free(delivery);
 }
 static void store_restore(Word object,const char *selector,Word username) {
     struct StoreRestoreDelivery *delivery=calloc(1,sizeof(*delivery));if(!delivery)stop("Allocation failed",selector);
@@ -266,8 +270,8 @@ static void store_products_cancel(Word object) {
 }
 static void guest_notification_haptic(Word object,const char *selector,Word kind) {
     if (kind>2) stop("Invalid notification feedback type",selector);
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
-    jmethodID haptic=(*env)->GetMethodID(env,cls,"guestHaptic","(I)V"); (*env)->CallVoidMethod(env,activity,haptic,(jint)kind); (*env)->DeleteLocalRef(env,cls);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
+    jmethodID haptic=(*env)->GetMethodID(env,cls,"guestHaptic","(I)V"); host_call_void(env,haptic,(jint)kind); (*env)->DeleteLocalRef(env,cls);
 }
 static void guest_simple_haptic(Word object,const char *selector) { guest_notification_haptic(object,selector,0); }
 static Word guest_impact_init(struct HostObject *object,const char *selector,Word style) {

@@ -5,7 +5,7 @@ static char *native_path(const char *path) {
     if (!relative || !*relative) return strdup(path);
     JNIEnv *env=attached_environment(path);
     jstring key=(*env)->NewStringUTF(env,relative);
-    jstring filename=(*env)->CallObjectMethod(env,activity,bundle_file_method,key);
+    jstring filename=host_call_object(env,bundle_file_method,key);
     (*env)->DeleteLocalRef(env,key);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionDescribe(env);
@@ -84,8 +84,12 @@ static Word array_first(struct Sequence *array) { return array->count ? array->i
 
 static Word sequence_index(struct Sequence *array,const char *selector,Word object) {
     int identical=!strcmp(selector,"indexOfObjectIdenticalTo:");
-    for (size_t index=0;index<array->count;++index)
-        if (identical ? array->items[index]==object : same_objects(array->items[index],object)) return index;
+    Word mutation=array->mutation;
+    for (size_t index=0;index<array->count;++index) {
+        int equal=identical ? array->items[index]==object : same_objects(array->items[index],object);
+        if (array->mutation!=mutation) stop("Collection changed during comparison",selector);
+        if (equal) return index;
+    }
     return INT64_MAX;  
 }
 
@@ -112,46 +116,88 @@ static int sequence_set(Word cls) {
 static void sequence_add(struct Sequence *array,const char *selector,Word object) {
     if (!object) stop("Nil collection object",selector);
     if (sequence_set(array->isa) && sequence_contains(array,selector,object)) return;
+    Word mutation=array->mutation;
+    Word held=array->owns_items ? sequence_item_reference(object,"retain") : object;
+    if (array->mutation!=mutation) { if(array->owns_items)sequence_item_reference(held,"release");stop("Collection changed during ownership",selector); }
     sequence_reserve(array,array->count+1,selector);
-    array->items[array->count++]=object;
+    array->items[array->count++]=held;
     ++array->mutation;
 }
 
 static void sequence_insert(struct Sequence *array,const char *selector,Word object,size_t index) {
     if (!object || index>array->count) stop("Invalid collection insertion",selector);
+    Word mutation=array->mutation;
+    Word held=array->owns_items ? sequence_item_reference(object,"retain") : object;
+    if (array->mutation!=mutation) { if(array->owns_items)sequence_item_reference(held,"release");stop("Collection changed during ownership",selector); }
     sequence_reserve(array,array->count+1,selector);
     memmove(array->items+index+1,array->items+index,(array->count-index)*sizeof(Word));
-    array->items[index]=object;
+    array->items[index]=held;
     ++array->count;
     ++array->mutation;
 }
 
 static void sequence_remove_at(struct Sequence *array,const char *selector,size_t index) {
     if (index>=array->count) stop("Collection index out of bounds",selector);
+    Word previous=array->items[index];
     memmove(array->items+index,array->items+index+1,(array->count-index-1)*sizeof(Word));
     --array->count;
     ++array->mutation;
+    if(array->owns_items)sequence_item_reference(previous,"release");
 }
 
 static void sequence_remove(struct Sequence *array,const char *selector,Word object) {
-    for (size_t index=array->count;index>0;--index)
-        if (same_objects(array->items[index-1],object)) sequence_remove_at(array,selector,index-1);
+    Word mutation=array->mutation;
+    unsigned owns=array->owns_items;
+    Word held=owns ? sequence_item_reference(object,"retain") : object;
+    if (array->mutation!=mutation) {
+        if (owns) sequence_item_reference(held,"release");
+        stop("Collection changed during ownership",selector);
+    }
+    for (size_t index=array->count;index>0;--index) {
+        int equal=same_objects(array->items[index-1],object);
+        if (array->mutation!=mutation) stop("Collection changed during comparison",selector);
+        if (equal) {
+            sequence_remove_at(array,selector,index-1);
+            if (array->mutation!=++mutation) stop("Collection changed during removal",selector);
+        }
+    }
+    if (owns) sequence_item_reference(held,"release");
 }
 
-static void sequence_clear(struct Sequence *array) { array->count=0; ++array->mutation; }
+static void sequence_clear(struct Sequence *array) {
+    Word *items=array->items;size_t count=array->count;unsigned owns=array->owns_items;
+    array->items=NULL;array->count=array->capacity=0;++array->mutation;
+    if(owns)for(size_t i=0;i<count;++i)sequence_item_reference(items[i],"release");
+    free(items);
+}
+static void sequence_take_contents(struct Sequence *array,struct Sequence *source) {
+    Word *items=array->items;size_t count=array->count;unsigned owns=array->owns_items;
+    array->items=source->items;array->count=source->count;array->capacity=source->capacity;array->owns_items=source->owns_items;++array->mutation;
+    source->items=NULL;source->count=source->capacity=0;sequence_destroy(source);
+    if(owns)for(size_t i=0;i<count;++i)sequence_item_reference(items[i],"release");
+    free(items);
+}
 
 static Word sequence_empty(Word cls) { return new_array(cls,"collection",NULL,0); }
 
 static Word sequence_copy(struct Sequence *array,const char *selector) {
-    int mutable=!strcmp(selector,"mutableCopy");
+    int mutable=!strcmp(selector,"mutableCopy") || !strcmp(selector,"mutableCopyWithZone:");
     const char *name=sequence_set(array->isa) ? (mutable ? "_OBJC_CLASS_$_NSMutableSet" : "_OBJC_CLASS_$_NSSet") :
         (mutable ? "_OBJC_CLASS_$_NSMutableArray" : "_OBJC_CLASS_$_NSArray");
-    return new_array(external_class(name),selector,array->items,array->count);
+    return sequence_copy_storage(array,external_class(name),selector);
 }
 
 static Word sequence_from_array(Word cls,const char *selector,struct Sequence *source) {
     struct Sequence *result=(void *)sequence_empty(cls);
-    for (size_t index=0;index<source->count;++index) sequence_add(result,selector,source->items[index]);
+    if(!source)return (Word)result;
+    if(sequence_object_class(source->isa)){
+        Word mutation=source->mutation;
+        for(size_t i=0;i<source->count;++i){sequence_add(result,selector,source->items[i]);if(source->mutation!=mutation)stop("Collection changed during copy",selector);}
+    }else{
+        struct ArrayView view=array_view((Word)source,selector);
+        for(size_t i=0;i<view.count;++i)sequence_add(result,selector,array_view_at(&view,i,selector));
+        if(array_view((Word)source,selector).count!=view.count)stop("Array changed during copy",selector);
+    }
     return (Word)result;
 }
 
@@ -395,11 +441,11 @@ static Word bundle_resource(Word self,const char *selector,Word name,Word type) 
     struct stat info;if (!io_stat(logical_path,&info)) return logical;
     {
         JNIEnv *env=attached_environment(selector);
-        static jmethodID method;if (!method) {jclass cls=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,cls,"localizedBundleResource","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");(*env)->DeleteLocalRef(env,cls);}
+        static jmethodID method;if (!method) {jclass cls=host_class_local(env);method=(*env)->GetMethodID(env,cls,"localizedBundleResource","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");(*env)->DeleteLocalRef(env,cls);}
         Word development=bundle_info_key(self,selector,copy_string("CFBundleDevelopmentRegion"));
         jstring base=(*env)->NewStringUTF(env,string_bytes(root,selector)),file=(*env)->NewStringUTF(env,string_bytes(filename,selector));
         jstring language=development ? (*env)->NewStringUTF(env,string_bytes(development,selector)) : NULL;
-        jstring result=(*env)->CallObjectMethod(env,activity,method,base,file,language);Word path=0;
+        jstring result=host_call_object(env,method,base,file,language);Word path=0;
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);else if (result) path=string_from_java(env,result,selector);
         if (result) (*env)->DeleteLocalRef(env,result);if (language) (*env)->DeleteLocalRef(env,language);(*env)->DeleteLocalRef(env,base);(*env)->DeleteLocalRef(env,file);
         return path;
@@ -427,7 +473,8 @@ static Word bundle_localized(Word self,const char *selector,Word key,Word fallba
 
 static Word string_from_data(Word cls,const char *selector,struct HostObject *data,Word encoding) {
     if (!data) return 0;
-    return text_decode(cls,(void *)data_buffer(data),data->content[0],encoding);
+    struct DataView view=data_view((Word)data,selector);
+    return text_decode(cls,view.bytes,view.length,encoding);
 }
 
 static Word string_init_data(Word self,const char *selector,struct HostObject *data,Word encoding) {
@@ -457,16 +504,45 @@ static Word instances_respond_selector(Word cls,const char *selector,const char 
     return wanted && find_implementation((Word)&prototype,wanted)!=NULL;
 }
 
+static Word pointer_map_allocate(Word),object_enumerator_allocate(Word),progress_allocate(Word);
+static Word text_container_allocate(Word),request_allocate(Word);
+static Word image_asset_allocate(Word);
+static Word layer_animation_allocate(Word);
+static Word property_animator_allocate(Word);
+static Word text_storage_allocate(Word),text_layout_allocate(Word);
+static void operation_object_destroy(Word),operation_queue_destroy(Word);
+static void calendar_object_destroy(Word),date_components_destroy(Word),date_formatter_destroy(Word);
 static Word host_allocate(Word cls) {
     const char *name=host_symbol(cls);
     if (!name) return guest_object(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_AVAssetWriter")) return media_writer_allocate(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_AVURLAsset")) return media_image_allocate(cls,0);
+    if (!strcmp(name,"_OBJC_CLASS_$_AVAssetImageGenerator")) return media_image_allocate(cls,1);
     if (!strcmp(name,"_OBJC_CLASS_$_NSArray") || !strcmp(name,"_OBJC_CLASS_$_NSMutableArray") ||
         !strcmp(name,"_OBJC_CLASS_$_NSOrderedSet") || !strcmp(name,"_OBJC_CLASS_$_NSMutableOrderedSet") ||
         !strcmp(name,"_OBJC_CLASS_$_NSIndexSet") || !strcmp(name,"_OBJC_CLASS_$_NSMutableIndexSet") || sequence_set(cls)) return sequence_empty(cls);
     if (!strcmp(name,"_OBJC_CLASS_$_NSDictionary") || !strcmp(name,"_OBJC_CLASS_$_NSMutableDictionary")) return empty_map(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSURLRequest") || !strcmp(name,"_OBJC_CLASS_$_NSMutableURLRequest")) return request_allocate(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSMapTable")) return pointer_map_allocate(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSEnumerator")) return object_enumerator_allocate(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSProgress")) return progress_allocate(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSTextContainer")) return text_container_allocate(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSTextStorage")) return text_storage_allocate(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSLayoutManager")) return text_layout_allocate(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_UIImageAsset")) return image_asset_allocate(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_UIViewPropertyAnimator")) return property_animator_allocate(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_CAAnimation") || !strcmp(name,"_OBJC_CLASS_$_CAPropertyAnimation") || !strcmp(name,"_OBJC_CLASS_$_CABasicAnimation") || !strcmp(name,"_OBJC_CLASS_$_CAKeyframeAnimation") || !strcmp(name,"_OBJC_CLASS_$_CASpringAnimation") || !strcmp(name,"_OBJC_CLASS_$_CAAnimationGroup")) return layer_animation_allocate(cls);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSMethodSignature")) return method_object_allocate(cls,signature_object_destroy);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSInvocation")) return method_object_allocate(cls,invocation_object_destroy);
     struct HostObject *object=calloc(1,host_allocation_size(cls));
     if (!object) stop("Allocation failed",name);
     object->isa=cls;
+    if (!strcmp(name,"_OBJC_CLASS_$_NSOperation") || !strcmp(name,"_OBJC_CLASS_$_NSBlockOperation") || !strcmp(name,"_OBJC_CLASS_$_NSInvocationOperation"))
+        allocation_lifetime_init((Word)object,operation_object_destroy,MANAGED_NATIVE);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSOperationQueue")) allocation_lifetime_init((Word)object,operation_queue_destroy,MANAGED_NATIVE);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSCalendar")) allocation_lifetime_init((Word)object,calendar_object_destroy,0);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSDateComponents")) allocation_lifetime_init((Word)object,date_components_destroy,0);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSDateFormatter")) allocation_lifetime_init((Word)object,date_formatter_destroy,0);
     return (Word)object;
 }
 
@@ -477,32 +553,25 @@ static Word new_object(Word cls) {
     return init(object,"init",0,0,0,0);
 }
 
-static int protocol_list_contains(Word list,Word target,unsigned depth) {
-    if (!list || depth>32) return 0;
-    size_t count=read_word(list);
-    if (count>4096) stop("Invalid protocol list","conformsToProtocol:");
-    for (size_t index=0;index<count;++index) {
-        Word protocol=read_word(list+8+8*index);
-        if (protocol==target) return 1;
-        if (in_image(protocol) && protocol_list_contains(read_word(protocol+16),target,depth+1)) return 1;
-    }
-    return 0;
-}
+static int host_protocol_conforms(Word,Word);
+static int protocol_list_conforms(Word,Word);
+static unsigned char protocol_conforms(Word,Word);
 
 static Word conforms_protocol(Word self,const char *selector,Word protocol) {
     if(!self || !protocol)return 0;
     Word cls=guest_class_object(self) || host_symbol(self) ? self : read_word(self);
     for (unsigned depth=0;depth<64 && cls;++depth) {
+        if (host_protocol_conforms(cls,protocol)) return 1;
         for(struct AddedProtocol *p=__atomic_load_n(&added_protocols,__ATOMIC_ACQUIRE);p;p=p->next)
-            if(p->cls==cls && (p->protocol==protocol || (in_image(p->protocol) && protocol_list_contains(read_word(p->protocol+16),protocol,0))))return 1;
+            if(p->cls==cls && protocol_conforms(p->protocol,protocol))return 1;
         if(in_image(cls)){
             Word ro=read_word(cls+32)&~(Word)7;
-            if(class_ro_valid(cls,ro) && protocol_list_contains(read_word(ro+40),protocol,0))return 1;
-            const Word *categories=(const Word *)(aslr+CATEGORIES_OFFSET);
-            for(unsigned index=0;index<CATEGORIES_COUNT;++index)
-                if(read_word(categories[index]+8)==cls && protocol_list_contains(read_word(categories[index]+32),protocol,0))return 1;
-            cls=read_word(cls+8);
-        } else if(dynamic_class(cls))cls=read_word(cls+8);
+            if(class_ro_valid(cls,ro) && protocol_list_conforms(read_word(ro+40),protocol))return 1;
+        }
+        const Word *categories=(const Word *)(aslr+CATEGORIES_OFFSET);
+        for(unsigned index=0;index<CATEGORIES_COUNT;++index)
+            if(read_word(categories[index]+8)==cls && protocol_list_conforms(read_word(categories[index]+32),protocol))return 1;
+        if(in_image(cls) || dynamic_class(cls))cls=read_word(cls+8);
         else cls=host_superclass(cls);
     }
     return 0;
@@ -514,6 +583,7 @@ static uint32_t big_endian32(const unsigned char *bytes) {
     return ((uint32_t)bytes[0]<<24)|((uint32_t)bytes[1]<<16)|((uint32_t)bytes[2]<<8)|bytes[3];
 }
 
+static void image_variant_destroy(Word);
 static Word image_from_data(Word cls,const char *selector,struct HostObject *data) {
     if (!data || data->content[0]<8) return 0;
     const unsigned char *bytes=(const void *)data_buffer(data);
@@ -540,9 +610,10 @@ static Word image_from_data(Word cls,const char *selector,struct HostObject *dat
     struct HostObject *image=calloc(1,sizeof(*image));
     if (!image) stop("Allocation failed",selector);
     image->isa=cls;
-    image->content[0]=(Word)data;
+    image->content[0]=metal_object_retain((Word)data);
     image->content[1]=width;
     image->content[2]=height;
+    allocation_lifetime_init((Word)image,image_variant_destroy,MANAGED_WEAK|MANAGED_ASSOCIATIONS);
     LOG("PNG metadata loaded %ux%u",width,height);
     return (Word)image;
 }
@@ -583,9 +654,10 @@ static Method foundation_method(Word object,const char *selector,const char *rec
     if (!strcmp(selector,"self")) return (Method)identity;
     if ((class_receiver || guest_class_object(object)) && !strcmp(selector,"instancesRespondToSelector:")) return (Method)instances_respond_selector;
     if ((class_receiver || guest_class_object(object)) && !strcmp(selector,"isSubclassOfClass:")) return (Method)is_subclass_of;
-    if (!strcmp(selector,"retain")) return (Method)metal_object_retain;
+    if (!strcmp(selector,"retain")) return (Method)metal_root_retain;
     if (!strcmp(selector,"autorelease")) return (Method)metal_object_autorelease;
-    if (!strcmp(selector,"release")) return (Method)metal_object_release;
+    if (!strcmp(selector,"release")) return (Method)metal_root_release;
+    if (!class_receiver && !strcmp(selector,"dealloc") && (in_image(read_word(object)) || dynamic_class(read_word(object)))) return (Method)object_dispose;
     if (!strcmp(selector,"conformsToProtocol:")) return (Method)conforms_protocol;
     if (!strcmp(selector,"description") || !strcmp(selector,"debugDescription")) return (Method)object_description;
     if (object==(Word)&defaults && !strcmp(selector,"synchronize")) return (Method)synchronized_defaults;
@@ -614,13 +686,13 @@ static Method foundation_method(Word object,const char *selector,const char *rec
     int set=!strcmp(receiver,"_OBJC_CLASS_$_NSSet") || !strcmp(receiver,"_OBJC_CLASS_$_NSMutableSet");
     int array=!strcmp(receiver,"_OBJC_CLASS_$_NSArray") || !strcmp(receiver,"_OBJC_CLASS_$_NSMutableArray");
     int mutable=!strcmp(receiver,"_OBJC_CLASS_$_NSMutableArray") || !strcmp(receiver,"_OBJC_CLASS_$_NSMutableSet");
-    if ((array || set) && object!=(Word)&arguments_array) {
+    if (array || set) {
         if (class_receiver) {
             if (!strcmp(selector,"array") || !strcmp(selector,"set") || !strcmp(selector,"arrayWithCapacity:") || !strcmp(selector,"setWithCapacity:")) return (Method)sequence_empty;
             if (!strcmp(selector,"setWithArray:") || !strcmp(selector,"arrayWithArray:")) return (Method)sequence_from_array;
             if (!strcmp(selector,"arrayWithObjects:count:")) return (Method)new_array;
         } else {
-            if (!strcmp(selector,"copy") || !strcmp(selector,"mutableCopy")) return (Method)sequence_copy;
+            if (!strcmp(selector,"copy") || !strcmp(selector,"copyWithZone:") || !strcmp(selector,"mutableCopy") || !strcmp(selector,"mutableCopyWithZone:")) return (Method)sequence_copy;
             if (!strcmp(selector,"count")) return (Method)array_count;
             if (!strcmp(selector,"containsObject:")) return (Method)sequence_contains;
             if (!strcmp(selector,"countByEnumeratingWithState:objects:count:")) return (Method)array_enumerate;

@@ -46,10 +46,43 @@ final class RsaKeys {
     static Key importKey(byte[] pkcs1, boolean privateKey) throws GeneralSecurityException {
         byte[] algorithm = new byte[] {0x30,0x0d,0x06,0x09,0x2a,(byte)0x86,0x48,(byte)0x86,(byte)0xf7,0x0d,0x01,0x01,0x01,0x05,0x00};
         KeyFactory factory = KeyFactory.getInstance("RSA");
-        return privateKey ? factory.generatePrivate(new PKCS8EncodedKeySpec(sequence(integer(BigInteger.ZERO), algorithm, der(4, pkcs1)))) :
-            factory.generatePublic(new X509EncodedKeySpec(sequence(algorithm, der(3, concatenate(new byte[] {0}, pkcs1)))));
+        if(privateKey) return factory.generatePrivate(new PKCS8EncodedKeySpec(sequence(integer(BigInteger.ZERO), algorithm, der(4, pkcs1))));
+        try { return factory.generatePublic(new X509EncodedKeySpec(sequence(algorithm, der(3, concatenate(new byte[] {0}, pkcs1))))); }
+        catch(java.security.spec.InvalidKeySpecException notPkcs1) { return factory.generatePublic(new X509EncodedKeySpec(pkcs1)); }
     }
     static int bitLength(Key key) { return ((RSAKey) key).getModulus().bitLength(); }
+    static java.security.PublicKey publicKey(Key key) throws GeneralSecurityException {
+        if(key instanceof RSAPublicKey) return (java.security.PublicKey)key;
+        if(!(key instanceof RSAPrivateCrtKey)) throw new GeneralSecurityException("RSA public component unavailable");
+        RSAPrivateCrtKey value=(RSAPrivateCrtKey)key;
+        return KeyFactory.getInstance("RSA").generatePublic(new java.security.spec.RSAPublicKeySpec(value.getModulus(),value.getPublicExponent()));
+    }
+    static byte[] exportKey(Key key) throws GeneralSecurityException {
+        if(key instanceof RSAPublicKey) {
+            RSAPublicKey pub=(RSAPublicKey)key;return sequence(integer(pub.getModulus()),integer(pub.getPublicExponent()));
+        }
+        if(!(key instanceof RSAPrivateCrtKey)) throw new GeneralSecurityException("RSA key is not exportable");
+        RSAPrivateCrtKey priv=(RSAPrivateCrtKey)key;
+        return sequence(integer(BigInteger.ZERO),integer(priv.getModulus()),integer(priv.getPublicExponent()),integer(priv.getPrivateExponent()),
+            integer(priv.getPrimeP()),integer(priv.getPrimeQ()),integer(priv.getPrimeExponentP()),integer(priv.getPrimeExponentQ()),integer(priv.getCrtCoefficient()));
+    }
+    static byte[] crypt(Key key, int padding, byte[] input, boolean decrypt) throws GeneralSecurityException {
+        if (decrypt ? !(key instanceof java.security.PrivateKey) : !(key instanceof java.security.PublicKey))
+            throw new GeneralSecurityException("Invalid key role for SecKey encryption");
+        String transformation;
+        switch (padding) {
+            case 0: transformation = "RSA/ECB/NoPadding"; break;
+            case 1: transformation = "RSA/ECB/PKCS1Padding"; break;
+            case 2: transformation = "RSA/ECB/OAEPWithSHA-1AndMGF1Padding"; break;
+            default: throw new GeneralSecurityException("Unsupported SecKey encryption padding");
+        }
+        Cipher cipher = Cipher.getInstance(transformation);
+        int mode = decrypt ? Cipher.DECRYPT_MODE : Cipher.ENCRYPT_MODE;
+        if (padding == 2) cipher.init(mode, key, new javax.crypto.spec.OAEPParameterSpec("SHA-1", "MGF1",
+            java.security.spec.MGF1ParameterSpec.SHA1, javax.crypto.spec.PSource.PSpecified.DEFAULT));
+        else cipher.init(mode, key);
+        return cipher.doFinal(input);
+    }
     private static byte[] digestInfo(int padding, byte[] input) throws GeneralSecurityException {
         if (padding == 0 || padding == 1) return input;
         String hex; int length;

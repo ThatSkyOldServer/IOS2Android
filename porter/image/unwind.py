@@ -1,10 +1,4 @@
-"""Translate ARM64 Mach-O compact unwind records into ELF .eh_frame.
-
-The original code and LSDA stay at their original image-relative offsets.
-Only the unwind container changes; Android's libc++abi then executes the
-original cleanup/catch landing pads. No runtime frame scanning is needed.
-Encoding reference: LLVM libunwind compact_unwind_encoding.h / CompactUnwinder.
-"""
+"""Translate compact unwind using LLVM libunwind encodings; preserve code and LSDA."""
 
 from collections import Counter
 import json

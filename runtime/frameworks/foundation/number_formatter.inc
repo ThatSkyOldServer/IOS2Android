@@ -34,11 +34,11 @@ static Word formatter_get_locale(struct NumberFormatter *formatter) { return for
 static void formatter_pattern(struct NumberFormatter *formatter,const char *selector,Word pattern) { formatter->positive=pattern ? text_copy(pattern,"copy") : 0; }
 static Word formatter_get_pattern(struct NumberFormatter *formatter) { return formatter->positive; }
 static jobject formatter_java(JNIEnv *env,struct NumberFormatter *formatter,const char *selector) {
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID create=(*env)->GetMethodID(env,type,"numberFormatter","(Ljava/lang/String;ILjava/lang/String;)Landroid/icu/text/NumberFormat;");
     Word identifier=formatter->locale ? locale_component((void *)formatter->locale,"localeIdentifier") : 0;
     jstring locale=identifier ? http_java_string(env,identifier) : NULL,pattern=formatter->positive ? http_java_string(env,formatter->positive) : NULL;
-    jobject result=(*env)->CallObjectMethod(env,activity,create,locale,(jint)formatter->style,pattern);
+    jobject result=host_call_object(env,create,locale,(jint)formatter->style,pattern);
     if (locale) (*env)->DeleteLocalRef(env,locale); if (pattern) (*env)->DeleteLocalRef(env,pattern); (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return NULL; }
     return result;
@@ -74,9 +74,9 @@ static Word formatter_string(struct NumberFormatter *formatter,const char *selec
 static Word formatter_number(struct NumberFormatter *formatter,const char *selector,Word string) {
     if (!string) return 0;
     JNIEnv *env=attached_environment(selector); jobject java=formatter_java(env,formatter,selector); if (!java) return 0;
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID parse=(*env)->GetMethodID(env,type,"parseFormattedNumber","(Landroid/icu/text/NumberFormat;Ljava/lang/String;)Ljava/lang/String;");
-    jstring input=http_java_string(env,string),text=(*env)->CallObjectMethod(env,activity,parse,java,input);
+    jstring input=http_java_string(env,string),text=host_call_object(env,parse,java,input);
     Word result=0;
     if (text) {
         const char *value=(*env)->GetStringUTFChars(env,text,NULL);

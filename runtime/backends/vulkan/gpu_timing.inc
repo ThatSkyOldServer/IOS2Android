@@ -1,5 +1,9 @@
-/* Metal GPU times use host monotonic seconds. Raw device ticks alone cannot
- * implement that contract; expose the properties only with calibrated clocks. */
+/* Metal timestamps require calibrated host monotonic clocks. */
+/* Read recorded queries after completion; WAIT ensures availability before pool reuse. */
+static VkResult metal_query_results_complete(VkQueryPool pool,uint32_t count,size_t size,uint64_t *ticks) {
+    return VKD(vkGetQueryPoolResults)(vulkan.device,pool,0,count,size,ticks,sizeof(uint64_t),
+        VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT);
+}
 static void metal_gpu_time_begin(struct MetalCommand *command) {
     if(!vulkan.calibrated_timestamps)return;
     struct MetalCommandPool *pool=command->pool_owner;
@@ -17,7 +21,7 @@ static void metal_gpu_time_end(struct MetalCommand *command) {
 static void metal_gpu_time_complete(struct MetalCommand *command) {
     if(!command->gpu_timestamps)return;
     uint64_t ticks[2];
-    if(VKD(vkGetQueryPoolResults)(vulkan.device,command->pool_owner->gpu_timestamps,0,2,sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS || ticks[1]<ticks[0])return;
+    if(metal_query_results_complete(command->pool_owner->gpu_timestamps,2,sizeof(ticks),ticks)!=VK_SUCCESS || ticks[1]<ticks[0])return;
     static pthread_mutex_t mutex=PTHREAD_MUTEX_INITIALIZER;
     static uint64_t host,device,calibrated_at;static int valid;
     struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);

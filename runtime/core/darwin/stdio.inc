@@ -49,10 +49,7 @@ __attribute__((used,noinline)) static int guest_sprintf_checked(char *destinatio
     return (int)length;
 }
 
-/* Every scanf variadic argument is a pointer. Apple arm64 stores these in
- * consecutive eight-byte stack slots; Android AAPCS64 va_list can consume the
- * same slots with its register-save areas marked exhausted. Native v*scanf
- * handles all formats, suppression, positional arguments and %n itself. */
+/* Darwin scanf pointers occupy eight-byte stack slots; mark Android register slots exhausted. */
 struct AndroidScanArguments { void *stack,*gr_top,*vr_top; int gr_offset,vr_offset; };
 static void scan_arguments(va_list *native,const unsigned char *guest) {
     struct AndroidScanArguments arguments={.stack=(void *)guest};

@@ -4,6 +4,17 @@
 #include <GLES3/gl31.h>
 #include <android/native_window_jni.h>
 
+/* The internal EGL worker cannot serve as a guest EAGL context. */
+static Word eagl_init_sharegroup(Word object,const char *selector,Word api,Word sharegroup) {
+    LOG_LIMITED(1,"EAGL context creation unavailable: api=%lu",api);
+    metal_object_release(object); return 0;
+}
+static Word eagl_init(Word object,const char *selector,Word api) { return eagl_init_sharegroup(object,selector,api,0); }
+static Word eagl_current(void) { return 0; }
+static unsigned char eagl_set_current(Word cls,const char *selector,Word context) { return context==0; }
+static unsigned char eagl_present(Word object,const char *selector,Word target) { return 0; }
+static unsigned char eagl_storage(Word object,const char *selector,Word target,Word drawable) { return 0; }
+
 struct GraphicsJob { void (*run)(void *); void *data; int done; struct GraphicsJob *next; };
 static struct {
     pthread_mutex_t mutex;
@@ -93,26 +104,57 @@ static void graphics_run(void (*run)(void *),void *data) {
     while (!job.done) pthread_cond_wait(&graphics.condition,&graphics.mutex);
     pthread_mutex_unlock(&graphics.mutex);
 }
-JNIEXPORT void JNICALL HOST_JNI(HostActivity_setRenderSurface)(JNIEnv *env,jobject instance,jobject surface,jint width,jint height) {
+struct SceneSurface {
+    Word host;
+    ANativeWindow *window;
+    unsigned generation;
+    int width,height;
+    struct SceneSurface *next;
+};
+static struct SceneSurface *scene_surfaces;
+static void metal_target_detach(Word);
+static ANativeWindow *scene_surface_snapshot(Word host,unsigned *generation,int *width,int *height) {
+    pthread_mutex_lock(&graphics.mutex);
+    struct SceneSurface *entry=scene_surfaces;
+    while(entry && entry->host!=host)entry=entry->next;
+    ANativeWindow *window=entry ? entry->window : NULL;
+    if(window){ANativeWindow_acquire(window);*generation=entry->generation;*width=entry->width;*height=entry->height;}
+    pthread_mutex_unlock(&graphics.mutex);
+    return window;
+}
+JNIEXPORT void JNICALL HOST_JNI(HostActivity_setRenderSurface)(JNIEnv *env,jobject instance,jlong host,jobject surface,jint width,jint height) {
     ANativeWindow *window=surface ? ANativeWindow_fromSurface(env,surface) : NULL;
     pthread_mutex_lock(&graphics.mutex);
-    ANativeWindow *old=graphics.window;
-    graphics.window=window; graphics.width=width; graphics.height=height; ++graphics.window_generation;
+    struct SceneSurface **slot=&scene_surfaces;
+    while(*slot && (*slot)->host!=(Word)host)slot=&(*slot)->next;
+    if(!*slot && window){*slot=calloc(1,sizeof(**slot));if(!*slot){pthread_mutex_unlock(&graphics.mutex);ANativeWindow_release(window);return;}(*slot)->host=host;}
+    ANativeWindow *old=NULL;
+    if(*slot){
+        struct SceneSurface *entry=*slot;old=entry->window;entry->window=window;entry->width=width;entry->height=height;++entry->generation;
+        if(!window){*slot=entry->next;free(entry);}
+    }
     pthread_mutex_unlock(&graphics.mutex);
-    if (old) ANativeWindow_release(old);
-    LOG("Android render Surface %s %dx%d",window ? "available" : "removed",width,height);
+    if(old)ANativeWindow_release(old);
+    if(!window)metal_target_detach(host);
+}
+static ANativeWindow *graphics_bootstrap_window(void) {
+    pthread_mutex_lock(&graphics.mutex);
+    ANativeWindow *window=scene_surfaces ? scene_surfaces->window : NULL;
+    if(window)ANativeWindow_acquire(window);
+    pthread_mutex_unlock(&graphics.mutex);
+    return window;
 }
 
 #include "../../backends/vulkan/device.inc"
 
-struct MetalLayer { Word object,device; Word pixel_format; struct GuestSize size; unsigned framebuffer_only,transaction,asynchronous; struct MetalLayer *next; };
+struct MetalLayer { Word object,device; Word pixel_format; struct GuestSize size; unsigned framebuffer_only,transaction,asynchronous; struct ViewState *geometry; struct MetalLayer *next; };
 static struct MetalLayer *metal_layers;
 static struct MetalLayer *metal_layer(Word object) {
     for (struct MetalLayer *layer=metal_layers;layer;layer=layer->next) if (layer->object==object) return layer;
     struct MetalLayer *layer=calloc(1,sizeof(*layer));
     if (!layer) stop("Allocation failed","CAMetalLayer");
     struct ViewState *view=view_state(object);
-    layer->object=object; layer->pixel_format=80; layer->framebuffer_only=1;
+    layer->object=object; layer->geometry=view; layer->pixel_format=80; layer->framebuffer_only=1;
     layer->size=(struct GuestSize){view->bounds.width*view->scale,view->bounds.height*view->scale};
     layer->next=metal_layers; metal_layers=layer; return layer;
 }
@@ -182,6 +224,10 @@ static void metal_set_drawable_size(Word object,const char *selector,struct Gues
 #include "../../backends/vulkan/compute_encoder.inc"
 #include "../../backends/vulkan/presentation.inc"
 static Method graphics_method(Word object,const char *selector,const char *receiver,int class_receiver) {
+    if(receiver && class_receiver && !strcmp(receiver,"_OBJC_CLASS_$_EAGLContext")) {
+        if(!strcmp(selector,"currentContext"))return (Method)eagl_current;
+        if(!strcmp(selector,"setCurrentContext:"))return (Method)eagl_set_current;
+    }
     Method present=metal_present_method(object,selector,receiver,class_receiver);
     if (present) return present;
     Method render=metal_render_method(object,selector,receiver,class_receiver);

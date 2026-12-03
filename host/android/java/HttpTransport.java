@@ -43,6 +43,15 @@ final class HttpTransport {
     private static native void complete(long token, int error, String description);
     private static native void authenticate(long token, String host, int port, X509Certificate[] chain);
     private static native boolean dispatchCallback(long token, Runnable runnable);
+    private static native void retainCallback(long token);
+    private static native void releaseCallback(long token);
+    private static native void transportFinished(long token);
+    private static native String[] cachedResponse(long token,String[] requestHeaders);
+    private static native byte[] cachedBody(long token);
+    private static native long cacheLimit(long token);
+    private static native int storeResponse(long token,byte[] body,long stored);
+    private static native void removeCachedResponse(long token);
+    private static native void invalidateCache(long token);
 
     private final Handler main;
     private final ExecutorService workers;
@@ -136,6 +145,13 @@ final class HttpTransport {
         Job(long token) { this(token, false); }
         Job(long token, boolean synchronous) { this.token = token; this.synchronous = synchronous; }
     }
+    private static final class Callback<T> extends FutureTask<T> {
+        final long token;
+        final java.util.concurrent.atomic.AtomicBoolean claimed=new java.util.concurrent.atomic.AtomicBoolean();
+        Callback(long token,Callable<T> action){super(action);this.token=token;retainCallback(token);}
+        @Override public void run(){if(!claimed.compareAndSet(false,true))return;try{super.run();}finally{releaseCallback(token);}}
+        @Override protected void done(){if(isCancelled() && claimed.compareAndSet(false,true))releaseCallback(token);}
+    }
 
     HttpTransport(Handler main, ExecutorService workers, FailureSink failures) {
         this.main = main; this.workers = workers; this.failures = failures;
@@ -144,7 +160,8 @@ final class HttpTransport {
     void start(long token) {
         Job job = new Job(token);
         if (jobs.putIfAbsent(token, job) != null) return;
-        workers.execute(() -> run(job));
+        try{workers.execute(() -> run(job));}
+        catch(RuntimeException failure){jobs.remove(token,job);transportFinished(token);throw failure;}
     }
 
     void sendSynchronously(long token) {
@@ -221,7 +238,7 @@ final class HttpTransport {
     private <T> T onMain(Job job, Callable<T> action) throws Exception {
         awaitRunning(job);
         if (job.synchronous) return action.call();
-        FutureTask<T> task = new FutureTask<>(action);
+        FutureTask<T> task = new Callback<>(job.token,action);
         job.callback=task;
         try {
             awaitRunning(job);
@@ -284,6 +301,17 @@ final class HttpTransport {
         }
         return fields.toArray(new String[0]);
     }
+    private boolean deliverCached(Job job,String[] cached,String[] fields,byte[] body,boolean refreshed) throws Exception {
+        if(body==null)throw new TransportError(-2000,"Cached response body is unavailable");
+        int code=Integer.parseInt(cached[1]);long length=Long.parseLong(cached[2]);
+        if(!decision(job,()->response(job.token,cached[0],code,fields,length,cached[3],cached[4])))return false;
+        for(int offset=0;offset<body.length;offset+=32768){
+            byte[] part=java.util.Arrays.copyOfRange(body,offset,Math.min(body.length,offset+32768));
+            onMain(job,()->{data(job.token,part,part.length);return null;});
+        }
+        if(refreshed && !decision(job,()->storeResponse(job.token,body,System.currentTimeMillis())))return false;
+        onMain(job,()->{complete(job.token,0,null);return null;});return true;
+    }
 
     private void run(Job job) {
         Runnable expiration = null;
@@ -317,11 +345,26 @@ final class HttpTransport {
                 connection.setConnectTimeout(job.timeout);
                 connection.setReadTimeout(job.timeout);
                 connection.setRequestMethod(info[1]);
-                connection.setUseCaches(info[3].equals("0"));
+                int policy=Integer.parseInt(info[3]);
+                connection.setUseCaches(false); // NSURLCache is the authoritative store.
                 for (int i = 6; i + 1 < info.length; i += 2) connection.setRequestProperty(info[i], info[i + 1]);
                 CookieJar cookies = job.settings[3] == 0 || info[5].equals("0") || job.settings[4]==0 ? null : cookieStores.computeIfAbsent(job.settings[4],ignored->new CookieJar());
                 if (cookies != null) for (Map.Entry<String, List<String>> field : cookies.manager.get(url.toURI(), connection.getRequestProperties()).entrySet())
                     if (connection.getRequestProperty(field.getKey()) == null) connection.setRequestProperty(field.getKey(), String.join("; ", field.getValue()));
+                // Disable transparent gzip so metadata and cached bytes describe
+                // the same representation. An explicit caller encoding is retained.
+                if(connection.getRequestProperty("Accept-Encoding")==null)connection.setRequestProperty("Accept-Encoding","identity");
+                Map<String,String> effective=new java.util.LinkedHashMap<>();
+                for(Map.Entry<String,List<String>> entry:connection.getRequestProperties().entrySet())
+                    effective.put(entry.getKey().toLowerCase(java.util.Locale.ROOT),String.join(", ",entry.getValue()));
+                boolean cacheable=HttpCachePolicy.eligible(info[1],length,effective);
+                String[] cached=cacheable ? cachedResponse(job.token,HttpCachePolicy.pairs(effective)) : null;
+                if(cacheable && HttpCachePolicy.reusable(policy,effective,cached,System.currentTimeMillis())){
+                    deliverCached(job,cached,java.util.Arrays.copyOfRange(cached,6,cached.length),cachedBody(job.token),false);return;
+                }
+                if(policy==3 || HttpCachePolicy.directives(effective.get("cache-control")).containsKey("only-if-cached"))throw new TransportError(-2000,"No cached response is available for this request");
+                boolean validating=cacheable && HttpCachePolicy.conditional(connection,effective,cached,policy);
+                if(policy==4)connection.setRequestProperty("Cache-Control","no-cache, no-store");
                 if (!job.synchronous && connection instanceof HttpsURLConnection) configureTLS(job, (HttpsURLConnection) connection);
                 // DEVELOPMENT_BEGIN
                 Log.i("I2AGuest", "HTTP " + info[1] + " " + url.getHost());
@@ -346,8 +389,16 @@ final class HttpTransport {
                         }
                     }
                     int code = connection.getResponseCode();
+                    long responseTime=System.currentTimeMillis();
+                    if(!info[1].equals("GET") && !info[1].equals("HEAD") && !info[1].equals("OPTIONS") && !info[1].equals("TRACE") && code>=200 && code<400)invalidateCache(job.token);
                     if (cookies != null) cookies.put(url.toURI(), connection.getHeaderFields(),(int)job.settings[5]);
                     String[] fields = headers(connection);
+                    if(code==304 && validating){
+                        String[] merged=HttpCachePolicy.revalidated(cached,fields,System.currentTimeMillis());
+                        boolean store=HttpCachePolicy.storable(info[1],Integer.parseInt(cached[1]),effective,merged);
+                        if(!store)removeCachedResponse(job.token);
+                        deliverCached(job,cached,merged,cachedBody(job.token),store);return;
+                    }
                     String location = connection.getHeaderField("Location");
                     if (location != null && (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)) {
                         if (redirects >= 20) throw new TransportError(-1007, "Too many HTTP redirects");
@@ -367,16 +418,25 @@ final class HttpTransport {
                     }
                     final String responseMime = mime, responseEncoding = encoding;
                     if (!decision(job, () -> response(job.token, url.toExternalForm(), code, fields, expected, responseMime, responseEncoding))) return;
+                    boolean save=cacheable && policy!=4 && HttpCachePolicy.storable(info[1],code,effective,fields);
+                    if(!save && cached!=null)removeCachedResponse(job.token);
+                    long limit=save ? cacheLimit(job.token) : 0;
+                    java.io.ByteArrayOutputStream copy=limit>0 && (expected<0 || expected<=limit) ? new java.io.ByteArrayOutputStream() : null;
                     InputStream incoming = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
                     if (incoming != null) try (InputStream input = incoming) {
                         byte[] buffer = new byte[32768];
                         for (int count; (count = input.read(buffer)) >= 0; ) {
                             awaitRunning(job);
                             if (count == 0) continue;
+                            if(copy!=null){if(count>limit-copy.size())copy=null;else copy.write(buffer,0,count);}
                             final int amount = count;
                             onMain(job, () -> { data(job.token, buffer, amount); return null; });
                         }
                     }
+                    if(copy!=null && (info[1].equals("HEAD") || expected<0 || expected==copy.size())){
+                        byte[] saved=copy.toByteArray();if(!decision(job,()->storeResponse(job.token,saved,responseTime)))return;
+                    }
+                    else if(save && cached!=null)removeCachedResponse(job.token);
                     // DEVELOPMENT_BEGIN
                     Log.i("I2AGuest", "HTTP " + url.getHost() + " status=" + code);
                     // DEVELOPMENT_END
@@ -407,6 +467,6 @@ final class HttpTransport {
                     }
                 }
             }
-        } finally { if (expiration != null) main.removeCallbacks(expiration); jobs.remove(job.token); }
+        } finally { if (expiration != null) main.removeCallbacks(expiration); jobs.remove(job.token);transportFinished(job.token); }
     }
 }

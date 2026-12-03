@@ -40,17 +40,17 @@ static struct GuestRect application_status_bar_frame(void) {
 static void application_set_status_style(Word object,const char *selector,long style,Word animated) {
     if (style<0 || style>3) stop("Invalid status bar style",selector);
     if (__atomic_exchange_n(&application_status_style,style,__ATOMIC_RELAXED)==style) return;
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"guestStatusBarStyle","(J)V");
-    (*env)->CallVoidMethod(env,activity,method,(jlong)style); (*env)->DeleteLocalRef(env,cls);
+    host_call_void(env,method,(jlong)style); (*env)->DeleteLocalRef(env,cls);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); stop("Android status bar style failed",selector); }
 }
 static void application_set_status_style_plain(Word object,const char *selector,long style) { application_set_status_style(object,selector,style,0); }
 static void application_set_status_hidden(Word object,const char *selector,unsigned char hidden,Word animation) {
     if (__atomic_exchange_n(&application_status_hidden,hidden!=0,__ATOMIC_RELAXED)==(hidden!=0)) return;
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"guestStatusBarHidden","(Z)V");
-    (*env)->CallVoidMethod(env,activity,method,(jboolean)(hidden!=0)); (*env)->DeleteLocalRef(env,cls);
+    host_call_void(env,method,(jboolean)(hidden!=0)); (*env)->DeleteLocalRef(env,cls);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); stop("Android status bar visibility failed",selector); }
 }
 static void application_set_status_hidden_plain(Word object,const char *selector,unsigned char hidden) { application_set_status_hidden(object,selector,hidden,0); }
@@ -58,9 +58,9 @@ static Word application_get_badge(void) { return (Word)application_badge; }
 static void application_set_badge(Word object,const char *selector,long badge) {
     if (badge<0) badge=0;
     if (badge>INT32_MAX) badge=INT32_MAX;
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"updateBadge","(I)V");
-    (*env)->CallVoidMethod(env,activity,method,(jint)badge); (*env)->DeleteLocalRef(env,cls);
+    host_call_void(env,method,(jint)badge); (*env)->DeleteLocalRef(env,cls);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env); stop("Android badge update failed",selector); }
     application_badge=badge;
 }
@@ -77,14 +77,13 @@ static void deliver_display_notifications(void *context) {
     if (changes&16) platform_notification("NSProcessInfoThermalStateDidChangeNotification",(Word)&process_info,0);
 }
 JNIEXPORT void JNICALL HOST_JNI(HostActivity_updateThermalSnapshot)(JNIEnv *env,jobject instance,jint status) {
-    /* Android NONE/LIGHT/MODERATE/SEVERE/CRITICAL map to Apple's four levels;
-     * shutdown/emergency remain critical. No per-frame platform query. */
+    /* Map Android thermal levels to four Apple levels; shutdown remains critical. */
     unsigned condition=status<=0 ? 0 : status<=2 ? 1 : status==3 ? 2 : 3;
     unsigned previous=__atomic_exchange_n(&process_thermal_condition,condition,__ATOMIC_RELAXED);
     if(previous!=condition && java_vm && started)schedule_main_function(deliver_display_notifications,(void *)(Word)16);
 }
 
-JNIEXPORT void JNICALL HOST_JNI(HostActivity_updateSystemSnapshot)(JNIEnv *env,jobject activity,jint width,jint height,jfloat scale,jint rotation,jboolean tablet,jfloat battery,jint battery_state,jboolean low_power) {
+JNIEXPORT void JNICALL HOST_JNI(HostActivity_updateSystemSnapshot)(JNIEnv *env,jobject host_instance,jint width,jint height,jfloat scale,jint rotation,jboolean tablet,jfloat battery,jint battery_state,jboolean low_power) {
     pthread_mutex_lock(&display_mutex);
     struct DisplayState previous=display_state;
     display_state=(struct DisplayState){width,height,rotation,tablet,battery_state,low_power,scale,battery};
@@ -136,6 +135,14 @@ static Word main_screen(Word cls) { screen_object.isa=cls; return (Word)&screen_
 static struct GuestRect screen_bounds(void) { struct DisplayState s=display_snapshot(); return (struct GuestRect){0,0,s.width/s.scale,s.height/s.scale}; }
 static struct GuestRect screen_native_bounds(void) { struct DisplayState s=display_snapshot(); return (struct GuestRect){0,0,s.width,s.height}; }
 static double screen_scale(void) { return display_snapshot().scale; }
+static double screen_brightness(void) {
+    JNIEnv *env=attached_environment("UIScreen brightness");jclass type=host_class_local(env);
+    jmethodID method=(*env)->GetMethodID(env,type,"guestScreenBrightness","()F");
+    jfloat value=host_call_float(env,method);(*env)->DeleteLocalRef(env,type);
+    if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Screen brightness query failed","UIScreen");}
+    if(!isfinite(value) || value<0 || value>1)stop("Screen brightness unavailable","UIScreen");
+    return value;
+}
 static Word notification_settings(Word cls,const char *selector,Word types,Word categories) {
     struct HostObject *settings=(void *)host_allocate(cls);
     settings->content[0]=types; settings->content[1]=categories;
@@ -166,9 +173,9 @@ static void register_remote_notifications(void) {
 static Word remote_notifications_registered(void) { return 0; }
 static void cancel_local_notifications(void) {
     JNIEnv *env=attached_environment("cancelAllLocalNotifications");
-    jclass cls=(*env)->GetObjectClass(env,activity);
+    jclass cls=host_class_local(env);
     jmethodID cancel=(*env)->GetMethodID(env,cls,"cancelLocalNotifications","()V");
-    (*env)->CallVoidMethod(env,activity,cancel);
+    host_call_void(env,cancel);
     (*env)->DeleteLocalRef(env,cls);
 }
 static Word application_state(void) { return (Word)__atomic_load_n(&current_application_state,__ATOMIC_ACQUIRE); }
@@ -188,9 +195,9 @@ static Word user_notification_get_delegate(Word object,const char *selector) {
     return __atomic_load_n(&((struct HostObject *)object)->content[0],__ATOMIC_ACQUIRE);
 }
 static Word application_protected_data(void) {
-    JNIEnv *env=attached_environment("isProtectedDataAvailable"); jclass type=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment("isProtectedDataAvailable"); jclass type=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,type,"keychainUnlocked","()Z");
-    Word result=(*env)->CallBooleanMethod(env,activity,method); (*env)->DeleteLocalRef(env,type); return result;
+    Word result=host_call_boolean(env,method); (*env)->DeleteLocalRef(env,type); return result;
 }
 static void application_lifecycle_event(const char *selector,const char *notification) {
     Method callback=find_implementation(app_delegate,selector);
@@ -213,6 +220,7 @@ static void application_lifecycle_transition(int value) {
         application_lifecycle_event("applicationWillEnterForeground:","UIApplicationWillEnterForegroundNotification");
     }
     __atomic_store_n(&current_application_state,value,__ATOMIC_RELEASE);
+
     if (value==0) application_lifecycle_event("applicationDidBecomeActive:","UIApplicationDidBecomeActiveNotification");
     else if (value==2) application_lifecycle_event("applicationDidEnterBackground:","UIApplicationDidEnterBackgroundNotification");
 }
@@ -231,6 +239,15 @@ JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_updateApplicationState)(JNIEnv *
     may_unwind=0;
     return failed ? (*env)->NewStringUTF(env,status) : NULL;
 }
+static double application_background_time(void) {
+    JNIEnv *env=attached_environment("backgroundTimeRemaining");
+    jclass cls=host_class_local(env);
+    jmethodID method=(*env)->GetMethodID(env,cls,"backgroundTimeRemaining","()D");
+    double seconds=host_call_double(env,method);
+    (*env)->DeleteLocalRef(env,cls);
+    if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Background time query failed","UIApplication");}
+    return seconds;
+}
 static void end_background_task(Word self,const char *selector,Word identifier) {
     pthread_mutex_lock(&background_task_mutex);
     struct BackgroundTask **slot=&background_tasks;
@@ -240,9 +257,9 @@ static void end_background_task(Word self,const char *selector,Word identifier) 
     pthread_mutex_unlock(&background_task_mutex);
     if (!task) return;
     JNIEnv *env=attached_environment(selector);
-    jclass cls=(*env)->GetObjectClass(env,activity);
+    jclass cls=host_class_local(env);
     jmethodID finish=(*env)->GetMethodID(env,cls,"endBackgroundTask","(J)V");
-    (*env)->CallVoidMethod(env,activity,finish,(jlong)identifier);
+    host_call_void(env,finish,(jlong)identifier);
     (*env)->DeleteLocalRef(env,cls);
     if (task->block) _Block_release((void *)task->block);
     free(task);
@@ -256,9 +273,9 @@ static Word begin_background_task(Word self,const char *selector,Word block) {
     Word identifier=task->identifier;
     pthread_mutex_unlock(&background_task_mutex);
     JNIEnv *env=attached_environment(selector);
-    jclass cls=(*env)->GetObjectClass(env,activity);
+    jclass cls=host_class_local(env);
     jmethodID begin=(*env)->GetMethodID(env,cls,"beginBackgroundTask","(J)Z");
-    jboolean accepted=(*env)->CallBooleanMethod(env,activity,begin,(jlong)identifier);
+    jboolean accepted=host_call_boolean(env,begin,(jlong)identifier);
     (*env)->DeleteLocalRef(env,cls);
     if (!accepted) { end_background_task(self,selector,identifier); return UINT64_MAX; }
     return identifier;
@@ -290,8 +307,8 @@ static void accessibility_post(unsigned notification,Word argument) {
     Word text=0,token=0;
     if(argument) { Word cls=read_word(argument);if(class_inherits(cls,external_class("_OBJC_CLASS_$_NSString")))text=argument;else if(class_inherits(cls,external_class("_OBJC_CLASS_$_UIView")))token=argument; }
     JNIEnv *env=attached_environment("Accessibility notification");static jmethodID method;
-    if(!method){jclass type=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,type,"postGuestAccessibility","(IJLjava/lang/String;)V");(*env)->DeleteLocalRef(env,type);}
-    jstring value=http_java_string(env,text);(*env)->CallVoidMethod(env,activity,method,(jint)notification,(jlong)token,value);if(value)(*env)->DeleteLocalRef(env,value);
+    if(!method){jclass type=host_class_local(env);method=(*env)->GetMethodID(env,type,"postGuestAccessibility","(IJLjava/lang/String;)V");(*env)->DeleteLocalRef(env,type);}
+    jstring value=http_java_string(env,text);host_call_void(env,method,(jint)notification,(jlong)token,value);if(value)(*env)->DeleteLocalRef(env,value);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Accessibility notification failed","Android");}
 }
 static Word resolve_accessibility_import(const char *name) {
@@ -371,17 +388,17 @@ static jstring ui_java_json(JNIEnv *env,Word object,Word *error) {
 }
 static Word notification_host_operation(const char *operation,Word payload,Word *error) {
     JNIEnv *env=attached_environment(operation);static jmethodID method;
-    if(!method){jclass type=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,type,"notificationOperation","(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");(*env)->DeleteLocalRef(env,type);}
+    if(!method){jclass type=host_class_local(env);method=(*env)->GetMethodID(env,type,"notificationOperation","(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");(*env)->DeleteLocalRef(env,type);}
     jstring name=(*env)->NewStringUTF(env,operation),input=payload ? ui_java_json(env,payload,error) : NULL;
     if(payload && !input){(*env)->DeleteLocalRef(env,name);return 0;}
-    jstring reply=(*env)->CallObjectMethod(env,activity,method,name,input);Word result=reply ? string_from_java(env,reply,operation) : 0;
+    jstring reply=host_call_object(env,method,name,input);Word result=reply ? string_from_java(env,reply,operation) : 0;
     (*env)->DeleteLocalRef(env,name);if(input)(*env)->DeleteLocalRef(env,input);if(reply)(*env)->DeleteLocalRef(env,reply);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android notification operation failed",operation);}return result;
 }
 static int notification_authorization_status(void) {
     JNIEnv *env=attached_environment("Notification authorization");static jmethodID method;
-    if(!method){jclass type=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,type,"notificationAuthorization","()I");(*env)->DeleteLocalRef(env,type);}
-    return (*env)->CallIntMethod(env,activity,method);
+    if(!method){jclass type=host_class_local(env);method=(*env)->GetMethodID(env,type,"notificationAuthorization","()I");(*env)->DeleteLocalRef(env,type);}
+    return host_call_int(env,method);
 }
 static Word notification_error(const char *description,int code) {
     struct GuestMap *info=(void *)empty_map(external_class("_OBJC_CLASS_$_NSDictionary"));map_set(info,"Notification error",copy_string(description),copy_string("NSLocalizedDescription"));
@@ -389,7 +406,7 @@ static Word notification_error(const char *description,int code) {
 }
 struct UICompletion { Word block,value,error;int two_arguments; };
 static void ui_completion_run(void *context) {
-    struct UICompletion *completion=context;struct GuestCallBoundary call={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
+    struct UICompletion *completion=context;GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
     int failed=setjmp(call.environment);
     if(!failed){Word invoke=read_word(completion->block+16);if(completion->two_arguments)((void (*)(Word,Word,Word))invoke)(completion->block,completion->value,completion->error);else((void (*)(Word,Word))invoke)(completion->block,completion->value);}
     active_guest_call_boundary=call.previous;_Block_release((void *)completion->block);free(completion);
@@ -402,8 +419,8 @@ static void ui_complete_callback(Word block,Word value,Word error,int two) {
 static void notification_authorize(Word object,const char *selector,Word options,Word block) {
     if(!block)return;
     if(options&~(Word)7){ui_complete_callback(block,0,notification_error("These notification authorization options are unavailable.",1),1);return;}
-    JNIEnv *env=attached_environment(selector);jclass type=(*env)->GetObjectClass(env,activity);jmethodID method=(*env)->GetMethodID(env,type,"requestNotificationAuthorization","(J)V");
-    Word copy=(Word)_Block_copy((void *)block);(*env)->CallVoidMethod(env,activity,method,(jlong)copy);(*env)->DeleteLocalRef(env,type);
+    JNIEnv *env=attached_environment(selector);jclass type=host_class_local(env);jmethodID method=(*env)->GetMethodID(env,type,"requestNotificationAuthorization","(J)V");
+    Word copy=(Word)_Block_copy((void *)block);host_call_void(env,method,(jlong)copy);(*env)->DeleteLocalRef(env,type);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);_Block_release((void *)copy);ui_complete_callback(block,0,notification_error("Unable to request notification authorization.",1),1);}
 }
 JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_completeNotificationAuthorization)(JNIEnv *env,jobject instance,jlong block,jboolean allowed) {
@@ -497,7 +514,7 @@ static void notification_cancel_local(Word object,const char *selector,Word loca
 }
 static void notification_show(Word payload,Word options) {
     JNIEnv *env=attached_environment("Notification presentation");Word error=0;jstring text=ui_java_json(env,payload,&error);if(!text)return;
-    jclass type=(*env)->GetObjectClass(env,activity);jmethodID method=(*env)->GetMethodID(env,type,"showLocalNotification","(Ljava/lang/String;J)V");(*env)->CallVoidMethod(env,activity,method,text,(jlong)options);(*env)->DeleteLocalRef(env,type);(*env)->DeleteLocalRef(env,text);
+    jclass type=host_class_local(env);jmethodID method=(*env)->GetMethodID(env,type,"showLocalNotification","(Ljava/lang/String;J)V");host_call_void(env,method,text,(jlong)options);(*env)->DeleteLocalRef(env,type);(*env)->DeleteLocalRef(env,text);
     if(options&1){Word badge=map_get((void *)payload,"Notification badge",copy_string("badge"));if(badge)application_set_badge(application_object,"Notification badge",(long)numeric_integer((void *)badge));}
 }
 struct NotificationReply { unsigned references,answered;Word payload; };
@@ -565,8 +582,14 @@ static Method ui_notification_method(Word object,const char *selector,const char
     }
     return NULL;
 }
+static Word application_layout_direction(Word object,const char *selector) {
+    JNIEnv *env=attached_environment(selector);jclass type=host_class_local(env);
+    jmethodID method=(*env)->GetMethodID(env,type,"guestLayoutDirection","()I");jint direction=host_call_int(env,method);(*env)->DeleteLocalRef(env,type);
+    if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Cannot query interface direction",selector);}return direction==1;
+}
 static Method ui_system_method(Word object,const char *selector,const char *receiver,int class_receiver) {
     if (!receiver) return NULL;
+    if(!class_receiver && !strcmp(receiver,"_OBJC_CLASS_$_UIApplication") && !strcmp(selector,"userInterfaceLayoutDirection"))return (Method)application_layout_direction;
     Method notification=ui_notification_method(object,selector,receiver,class_receiver);if(notification)return notification;
     if (!strcmp(receiver,"_OBJC_CLASS_$_NSValue")) {
         if (class_receiver && !strcmp(selector,"valueWithCGRect:")) return (Method)value_rect;
@@ -593,6 +616,7 @@ static Method ui_system_method(Word object,const char *selector,const char *rece
             if (!strcmp(selector,"bounds")) return (Method)screen_bounds;
             if (!strcmp(selector,"nativeBounds")) return (Method)screen_native_bounds;
             if (!strcmp(selector,"scale") || !strcmp(selector,"nativeScale")) return (Method)screen_scale;
+            if (!strcmp(selector,"brightness")) return (Method)screen_brightness;
         }
     }
     if (!strcmp(receiver,"_OBJC_CLASS_$_UIUserNotificationSettings")) {
@@ -614,6 +638,7 @@ static Method ui_system_method(Word object,const char *selector,const char *rece
         if (!strcmp(selector,"setApplicationIconBadgeNumber:")) return (Method)application_set_badge;
         if (!strcmp(selector,"applicationIconBadgeNumber")) return (Method)application_get_badge;
         if (!strcmp(selector,"applicationState")) return (Method)application_state;
+        if (!strcmp(selector,"backgroundTimeRemaining")) return (Method)application_background_time;
         if (!strcmp(selector,"registerForRemoteNotifications")) return (Method)register_remote_notifications;
         if (!strcmp(selector,"isRegisteredForRemoteNotifications")) return (Method)remote_notifications_registered;
         if (!strcmp(selector,"registerUserNotificationSettings:")) return (Method)register_user_notifications;

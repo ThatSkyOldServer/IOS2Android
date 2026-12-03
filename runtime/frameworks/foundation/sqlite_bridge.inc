@@ -1,6 +1,4 @@
-/* This IPA imports 27 fixed-argument SQLite entry points. SQLite's public C ABI
- * is shared by Apple/Android ARM64; SQL, callbacks, transactions and errors run
- * in the unmodified SQLite implementation. Only filenames cross the VFS seam. */
+/* SQLite shares the ARM64 C ABI; map filenames at the sandbox boundary. */
 static void *sqlite_library;
 static pthread_once_t sqlite_once=PTHREAD_ONCE_INIT;
 static void load_sqlite(void) {

@@ -9,7 +9,7 @@ struct DirectoryEnumerator {
 _Static_assert(sizeof(struct DirectoryFrame)==32 &&
     offsetof(struct DirectoryEnumerator,lifetime)==72 &&
     sizeof(struct DirectoryEnumerator)==88,"Directory enumerator ARM64 layout");
-static void directory_frame_close(struct DirectoryFrame *frame){if(frame->directory)closedir(frame->directory);if(frame->entries){free(frame->entries->items);free(frame->entries);}free(frame->relative);}
+static void directory_frame_close(struct DirectoryFrame *frame){if(frame->directory)closedir(frame->directory);if(frame->entries){sequence_destroy(frame->entries);}free(frame->relative);}
 static void directory_enumerator_destroy(Word object) {
     struct DirectoryEnumerator *e=(void *)object;
     for (size_t i=0;i<e->depth;++i) directory_frame_close(e->frames+i);
@@ -37,9 +37,7 @@ static Word directory_enumerator_create(Word manager,const char *selector,Word p
     struct DirectoryEnumerator *e=calloc(1,sizeof(*e)); if (!e) { free(root); stop("Allocation failed",selector); }
     e->isa=external_class("_OBJC_CLASS_$_NSDirectoryEnumerator"); e->root=root;
     if (!directory_push(e,"")) { directory_enumerator_destroy((Word)e); return 0; }
-    /* One dedicated synthetic class, O(1) existing ARC dispatch. No registry,
-     * general Foundation GC, new thread, or per-frame cleanup scan. */
-    metal_lifetime_init((Word)e,offsetof(struct DirectoryEnumerator,lifetime),directory_enumerator_destroy);
+        metal_lifetime_init((Word)e,offsetof(struct DirectoryEnumerator,lifetime),directory_enumerator_destroy);
     return metal_object_autorelease((Word)e);
 }
 static Word directory_enumerator_next(struct DirectoryEnumerator *e,const char *selector) {

@@ -10,7 +10,7 @@ struct SessionTask {
     struct SessionTask *next;
 };
 struct SessionRecord { struct Session *session; Word tail; int notified; struct SessionRecord *next; };
-struct SessionReply { struct SessionTask *task; Word challenge; int answered; };
+struct SessionReply { struct SessionTask *task; Word challenge,cache,cache_request;double stored;int answered;unsigned references; };
 struct SessionReplyBlock { struct Block_layout layout; struct SessionReply *reply; };
 struct SessionEvent { struct Session *session; struct SessionTask *task; int kind; Word first,second; int64_t count,total,expected; struct SessionReply *reply; };
 struct SessionEventBlock { struct Block_layout layout; struct SessionEvent *event; };
@@ -18,6 +18,36 @@ static pthread_mutex_t session_mutex=PTHREAD_MUTEX_INITIALIZER;
 static struct SessionTask *session_tasks;
 static struct SessionRecord *session_records;
 static Word next_task_identifier=1;
+static void session_transport_destroy(Word object) { free((void *)object); }
+static void session_destroy(Word object) {
+    struct Session *session=(void *)object;pthread_mutex_lock(&session_mutex);
+    struct SessionRecord **slot=&session_records;while(*slot && (*slot)->session!=session)slot=&(*slot)->next;
+    struct SessionRecord *record=*slot;if(record)*slot=record->next;pthread_mutex_unlock(&session_mutex);
+    if(record){metal_object_release(record->tail);free(record);}
+    dictionary_reference(session->configuration,"release");dictionary_reference(session->delegate,"release");dictionary_reference(session->queue,"release");dictionary_reference(session->description,"release");free(session);
+}
+static void session_task_destroy(Word object) {
+    struct SessionTask *task=(void *)object;
+    if(task->file>=0)close(task->file);if(task->path){unlink(task->path);free(task->path);}
+    if(task->completion)_Block_release((void *)task->completion);
+    Word fields[]={task->connection,task->data,task->error,task->description,task->creation_error,(Word)task->session};
+    for(size_t i=0;i<COUNT(fields);++i)dictionary_reference(fields[i],"release");free(task);
+}
+static void session_reply_release(struct SessionReply *reply) {
+    if(!reply || __atomic_sub_fetch(&reply->references,1,__ATOMIC_ACQ_REL))return;
+    dictionary_reference(reply->challenge,"release");metal_object_release(reply->cache);metal_object_release(reply->cache_request);metal_object_release((Word)reply->task);free(reply);
+}
+static void session_reply_copy(void *destination,const void *source) {
+    struct SessionReply *reply=((const struct SessionReplyBlock *)source)->reply;
+    ((struct SessionReplyBlock *)destination)->reply=reply;if(reply)__atomic_add_fetch(&reply->references,1,__ATOMIC_RELAXED);
+}
+static void session_reply_dispose(const void *block) { session_reply_release(((const struct SessionReplyBlock *)block)->reply); }
+static void session_event_release(void *pointer) {
+    struct SessionEvent *event=pointer;
+    if(event->kind!=8 && event->kind!=9){dictionary_reference(event->first,"release");dictionary_reference(event->second,"release");}
+    else if(event->first)_Block_release((void *)event->first);
+    session_reply_release(event->reply);metal_object_release((Word)event->task);metal_object_release((Word)event->session);free(event);
+}
 static Word session_ensure_queue(struct Session *session) {
     pthread_mutex_lock(&session_mutex);
     if (!session->queue) {
@@ -51,18 +81,20 @@ static void session_check_invalidated(struct Session *session) {
     pthread_mutex_unlock(&session_mutex);
     if (notify) {
         struct SessionEvent *event=calloc(1,sizeof(*event)); if (!event) stop("Allocation failed","URLSession invalidation");
-        event->session=session; event->kind=6; session_emit(event);
+        event->session=(void *)metal_object_retain((Word)session);event->kind=6;session_emit(event);
     }
 }
 static void session_finish(struct SessionTask *task,Word error) {
     pthread_mutex_lock(&session_mutex);
     if (task->state==3) { pthread_mutex_unlock(&session_mutex); return; }
-    task->state=3; task->error=error;
+    task->state=3;task->error=dictionary_reference(error,"retain");
     if (task->file>=0) { close(task->file); task->file=-1; }
     pthread_mutex_unlock(&session_mutex);
     struct SessionEvent *event=calloc(1,sizeof(*event)); if (!event) stop("Allocation failed","URLSession completion");
-    event->session=task->session; event->task=task; event->kind=4; event->first=error; session_emit(event);
+    event->session=(void *)metal_object_retain((Word)task->session);event->task=(void *)metal_object_retain((Word)task);event->kind=4;event->first=dictionary_reference(error,"retain");session_emit(event);
     session_check_invalidated(task->session);
+    pthread_mutex_lock(&session_mutex);struct SessionTask **slot=&session_tasks;while(*slot && *slot!=task)slot=&(*slot)->next;int found=*slot!=NULL;if(found)*slot=task->next;pthread_mutex_unlock(&session_mutex);
+    if(found)metal_object_release((Word)task);
 }
 static void session_cancel(struct SessionTask *task) {
     pthread_mutex_lock(&session_mutex);
@@ -72,22 +104,24 @@ static void session_cancel(struct SessionTask *task) {
     session_finish(task,session_error(-999,"The URLSession task was cancelled"));
 }
 static void session_resolve_decision(struct SessionTask *task,int accepted) {
-    JNIEnv *env=attached_environment("URLSession response decision"); jclass type=(*env)->GetObjectClass(env,activity);
-    jmethodID resolve=(*env)->GetMethodID(env,type,"resolveConnectionDecision","(JI)V");
-    (*env)->CallVoidMethod(env,activity,resolve,(jlong)connection_state(task->connection),(jint)accepted); (*env)->DeleteLocalRef(env,type);
+    JNIEnv *env=attached_environment("URLSession response decision"); jclass type=host_class_local(env);
+    jmethodID resolve=(*env)->GetStaticMethodID(env,type,"resolveConnectionDecision","(JI)V");
+    (*env)->CallStaticVoidMethod(env,host_activity_class,resolve,(jlong)connection_state(task->connection),(jint)accepted); (*env)->DeleteLocalRef(env,type);
 }
 static void session_response_reply(struct SessionReplyBlock *block,Word disposition) {
     struct SessionReply *reply=block->reply;
     if (__atomic_exchange_n(&reply->answered,1,__ATOMIC_ACQ_REL)) return;
+    if(__atomic_load_n(&reply->task->state,__ATOMIC_ACQUIRE)>=2)return;
     if (disposition==1) session_resolve_decision(reply->task,1);
     else { session_resolve_decision(reply->task,0); session_cancel(reply->task); }
 }
 static void session_redirect_reply(struct SessionReplyBlock *block,Word request) {
     struct SessionReply *reply=block->reply;
     if (__atomic_exchange_n(&reply->answered,1,__ATOMIC_ACQ_REL)) return;
+    if(__atomic_load_n(&reply->task->state,__ATOMIC_ACQUIRE)>=2)return;
     if (!request) { session_resolve_decision(reply->task,0); session_cancel(reply->task); return; }
     struct ConnectionState *connection=connection_state(reply->task->connection);
-    connection->request=request_copy((void *)request,"copy"); connection->body_offset=0; connection->body_open=0;
+    connection_replace_request(connection,request);
     session_resolve_decision(reply->task,1);
 }
 static void session_auth_reply(struct SessionReplyBlock *block,Word disposition,Word credential) {
@@ -97,13 +131,22 @@ static void session_auth_reply(struct SessionReplyBlock *block,Word disposition,
     if (!disposition) challenge_use((Word)challenge,"useCredential:forAuthenticationChallenge:",(void *)credential,challenge);
     else authentication_answer(challenge,disposition==1 ? 1 : 2);
 }
+static void session_cache_reply(struct SessionReplyBlock *block,Word response) {
+    struct SessionReply *reply=block->reply;if(__atomic_exchange_n(&reply->answered,1,__ATOMIC_ACQ_REL))return;
+    if(__atomic_load_n(&reply->task->state,__ATOMIC_ACQUIRE)>=2)return;
+    if(response)response_cache_store_at(reply->cache,"URLSession cache",response,reply->cache_request,reply->stored);
+    else response_cache_remove(reply->cache,"URLSession cache veto",reply->cache_request);
+    session_resolve_decision(reply->task,1);
+}
 static void session_event_invoke(struct SessionEventBlock *block) {
     struct SessionEvent *event=block->event;
     struct Session *session=event->session;
     struct SessionTask *task=event->task;
     const char *selector=NULL; Method method=NULL;
-    static struct Block_descriptor_1 reply_descriptor={0,sizeof(struct SessionReplyBlock)};
-    struct SessionReplyBlock reply={.layout={.isa=_NSConcreteStackBlock,.flags=0,.reserved=0,.descriptor=&reply_descriptor},.reply=event->reply};
+    static const struct {struct Block_descriptor_1 base;struct Block_descriptor_2 helpers;} reply_descriptor={{0,sizeof(struct SessionReplyBlock)},{session_reply_copy,session_reply_dispose}};
+    struct SessionReplyBlock reply={.layout={.isa=_NSConcreteStackBlock,.flags=BLOCK_HAS_COPY_DISPOSE,.reserved=0,.descriptor=(void *)&reply_descriptor},.reply=event->reply};
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
+    int failed=setjmp(call.environment);if(!failed){
     if (event->kind==0) {
         selector="URLSession:dataTask:didReceiveResponse:completionHandler:"; method=find_implementation(session->delegate,selector);
         reply.layout.invoke=(void (*)(void *,...))session_response_reply;
@@ -133,6 +176,8 @@ static void session_event_invoke(struct SessionEventBlock *block) {
             if (method) method(session->delegate,selector,(Word)session,(Word)task,event->first,0);
         }
         if (task->path) unlink(task->path);
+        Word completion=task->completion;task->completion=0;if(completion)_Block_release((void *)completion);
+        Word data=task->data;task->data=0;metal_object_release(data);
     } else if (event->kind==5) {
         selector="URLSession:task:didReceiveChallenge:completionHandler:"; method=find_implementation(session->delegate,selector);
         reply.layout.invoke=(void (*)(void *,...))session_auth_reply;
@@ -145,9 +190,13 @@ static void session_event_invoke(struct SessionEventBlock *block) {
     } else if (event->kind==6) {
         selector="URLSession:didBecomeInvalidWithError:"; method=find_implementation(session->delegate,selector);
         if (method) method(session->delegate,selector,(Word)session,0,0,0);
+        Word delegate=session->delegate;session->delegate=0;dictionary_reference(delegate,"release");
     } else if (event->kind==7) {
         selector="URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:"; method=find_implementation(session->delegate,selector);
         if (method) ((void (*)(Word,const char *,Word,Word,int64_t,int64_t,int64_t))method)(session->delegate,selector,(Word)session,(Word)task,event->count,event->total,event->expected);
+    } else if(event->kind==10){
+        selector="URLSession:dataTask:willCacheResponse:completionHandler:";method=find_implementation(session->delegate,selector);reply.layout.invoke=(void (*)(void *,...))session_cache_reply;
+        if(method)method(session->delegate,selector,(Word)session,(Word)task,event->first,(Word)&reply);else session_cache_reply(&reply,event->first);
     } else if (event->kind==8 || event->kind==9) {
         Word arrays[3]={sequence_empty(external_class("_OBJC_CLASS_$_NSArray")),sequence_empty(external_class("_OBJC_CLASS_$_NSArray")),sequence_empty(external_class("_OBJC_CLASS_$_NSArray"))};
         pthread_mutex_lock(&session_mutex);
@@ -156,35 +205,40 @@ static void session_event_invoke(struct SessionEventBlock *block) {
         pthread_mutex_unlock(&session_mutex);
         if (event->kind==9) ((void (*)(Word,Word))read_word(event->first+16))(event->first,arrays[0]);
         else ((void (*)(Word,Word,Word,Word))read_word(event->first+16))(event->first,arrays[0],arrays[1],arrays[2]);
-        _Block_release((void *)event->first);
+        for(size_t i=0;i<3;++i)metal_object_autorelease(arrays[i]);
     }
-    free(event);
+    }active_guest_call_boundary=call.previous;if(failed)propagate_guest_failure();
 }
 static void session_emit(struct SessionEvent *event) {
     static struct Block_descriptor_1 descriptor={0,sizeof(struct SessionEventBlock)};
     struct SessionEventBlock block={.layout={.isa=_NSConcreteStackBlock,.flags=0,.reserved=0,.invoke=(void (*)(void *,...))session_event_invoke,.descriptor=&descriptor},.event=event};
     Word queue=session_ensure_queue(event->session);
     Word operation=block_operation(external_class("_OBJC_CLASS_$_NSBlockOperation"),"URLSession callback",(Word)&block);
+    operation_state(operation)->discard_dependencies=1;
+    operation_state(operation)->cleanup=session_event_release;operation_state(operation)->cleanup_context=event;
     pthread_mutex_lock(&session_mutex);
     struct SessionRecord *record=session_records;
     while (record && record->session!=event->session) record=record->next;
     if (!record) { record=calloc(1,sizeof(*record)); if (!record) { pthread_mutex_unlock(&session_mutex); stop("Allocation failed","NSURLSession"); } record->session=event->session; record->next=session_records; session_records=record; }
-    if (record->tail) operation_add_dependency(operation,"URLSession ordering",record->tail);
-    record->tail=operation;
+    Word previous=record->tail;
+    if (previous) operation_add_dependency(operation,"URLSession ordering",previous);
+    record->tail=metal_object_retain(operation);
     pthread_mutex_unlock(&session_mutex);
+    metal_object_release(previous);
     queue_add(queue,"URLSession callback",operation);
+    metal_object_release(operation);
 }
 static struct SessionEvent *session_event(struct SessionTask *task,int kind,Word first,Word second,int reply) {
     struct SessionEvent *event=calloc(1,sizeof(*event)); if (!event) stop("Allocation failed","NSURLSession event");
-    event->session=task->session; event->task=task; event->kind=kind; event->first=first; event->second=second;
-    if (reply) { event->reply=calloc(1,sizeof(*event->reply)); if (!event->reply) stop("Allocation failed","URLSession reply"); event->reply->task=task; }
+    event->session=(void *)metal_object_retain((Word)task->session);event->task=(void *)metal_object_retain((Word)task);event->kind=kind;event->first=dictionary_reference(first,"retain");event->second=dictionary_reference(second,"retain");
+    if(reply){event->reply=calloc(1,sizeof(*event->reply));if(!event->reply)stop("Allocation failed","URLSession reply");event->reply->task=(void *)metal_object_retain((Word)task);event->reply->references=1;}
     return event;
 }
 static int session_http_redirect(Word object,Word request,Word response) {
     struct SessionTask *task=(void *)object;
     if (!find_implementation(task->session->delegate,"URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:")) {
         struct ConnectionState *connection=connection_state(task->connection);
-        connection->request=request_copy((void *)request,"copy"); connection->body_offset=0; connection->body_open=0; return 1;
+        connection_replace_request(connection,request);return 1;
     }
     session_emit(session_event(task,3,request,response,1)); return 2;
 }
@@ -192,6 +246,13 @@ static int session_http_response(Word object,Word response) {
     struct SessionTask *task=(void *)object; task->expected_receive=((struct HttpResponse *)response)->length;
     if (task->completion || task->kind==2 || !find_implementation(task->session->delegate,"URLSession:dataTask:didReceiveResponse:completionHandler:")) return 1;
     session_emit(session_event(task,0,response,0,1)); return 2;
+}
+static int session_http_cache(Word object,Word cached,double stored) {
+    struct SessionTask *task=(void *)object;struct ConnectionState *connection=connection_state(task->connection);
+    if(task->kind==2 || !find_implementation(task->session->delegate,"URLSession:dataTask:willCacheResponse:completionHandler:")){
+        response_cache_store_at(connection->cache,"URLSession cache",cached,connection->cache_request,stored);return 1;
+    }
+    struct SessionEvent *event=session_event(task,10,cached,0,1);event->reply->cache=metal_object_retain(connection->cache);event->reply->cache_request=metal_object_retain(connection->cache_request);event->reply->stored=stored;session_emit(event);return 2;
 }
 static struct SessionTask *transport_task(struct HostObject *delegate) { return (void *)delegate->content[0]; }
 static void session_received_data(struct HostObject *delegate,const char *selector,Word connection,struct HostObject *data) {
@@ -206,7 +267,7 @@ static void session_received_data(struct HostObject *delegate,const char *select
         }
         struct SessionEvent *event=session_event(task,7,0,0,0); event->count=data->content[0]; event->total=task->received; event->expected=task->expected_receive; session_emit(event);
     } else if (task->completion) {
-        if (!task->data) task->data=data_allocate(external_class("_OBJC_CLASS_$_NSMutableData"),"dataWithCapacity:",data->content[0]);
+        if (!task->data) task->data=owned_data_adopt(data_allocate(external_class("_OBJC_CLASS_$_NSMutableData"),"dataWithCapacity:",data->content[0]));
         data_append((void *)task->data,selector,data);
     } else session_emit(session_event(task,1,(Word)data,0,0));
 }
@@ -217,18 +278,19 @@ static void session_sent_body(struct HostObject *delegate,const char *selector,W
 static void session_connection_failed(struct HostObject *delegate,const char *selector,Word connection,Word error) { session_finish(transport_task(delegate),error); }
 static void session_connection_complete(struct HostObject *delegate,const char *selector,Word connection) {
     struct SessionTask *task=transport_task(delegate);
-    if (task->completion && task->kind!=2 && !task->data) task->data=data_empty(external_class("_OBJC_CLASS_$_NSData"));
+    if (task->completion && task->kind!=2 && !task->data) task->data=owned_data_bytes(external_class("_OBJC_CLASS_$_NSData"),"Empty response",NULL,0);
     session_finish(task,0);
 }
 static void session_connection_auth(struct HostObject *delegate,const char *selector,Word connection,Word challenge) {
     struct SessionTask *task=transport_task(delegate);
-    struct SessionEvent *event=session_event(task,5,challenge,0,1); event->reply->challenge=challenge; session_emit(event);
+    struct SessionEvent *event=session_event(task,5,challenge,0,1);event->reply->challenge=dictionary_reference(challenge,"retain");session_emit(event);
 }
 static Word session_task_create(struct Session *session,Word request,Word completion,int kind) {
     if (session->invalidated) stop("Session is invalidated","NSURLSession task construction");
     struct SessionTask *task=calloc(1,sizeof(*task)); if (!task) stop("Allocation failed","NSURLSessionTask");
     task->object.isa=external_class(kind==2 ? "_OBJC_CLASS_$_NSURLSessionDownloadTask" : kind==1 ? "_OBJC_CLASS_$_NSURLSessionUploadTask" : "_OBJC_CLASS_$_NSURLSessionDataTask");
-    task->session=session; task->state=1; task->suspensions=1; task->kind=kind; task->file=-1; task->priority=0.5f;
+    task->session=(void *)metal_object_retain((Word)session);task->state=1;task->suspensions=1;task->kind=kind;task->file=-1;task->priority=0.5f;
+    allocation_lifetime_init((Word)task,session_task_destroy,0);
     task->expected_receive=task->expected_send=-1; task->identifier=__atomic_fetch_add(&next_task_identifier,1,__ATOMIC_RELAXED);
     task->completion=completion ? (Word)_Block_copy((void *)completion) : 0;
     if (configuration_values((void *)session->configuration)->background_identifier)
@@ -241,19 +303,23 @@ static Word session_task_create(struct Session *session,Word request,Word comple
         struct GuestMap *headers=(void *)config->headers;
         for (size_t i=0;headers && i<headers->count;++i) if (!request_header_value(copy,"Session headers",headers->entries[i].key)) request_header(copy,"setValue:forHTTPHeaderField:",headers->entries[i].value,headers->entries[i].key);
         struct HostObject *delegate=(void *)host_allocate(external_class("_OBJC_CLASS_$_I2ASessionTransport")); delegate->content[0]=(Word)task;
+        allocation_lifetime_init((Word)delegate,session_transport_destroy,0);
         task->connection=connection_init(host_allocate(external_class("_OBJC_CLASS_$_NSURLConnection")),"Session connection",(Word)copy,(Word)delegate,0);
+        metal_object_release((Word)delegate);
+        metal_object_release((Word)copy);
         struct ConnectionState *state=connection_state(task->connection); state->runloop=core_main_runloop(); state->session_task=(Word)task;
+        state->cache=dictionary_reference(config->url_cache,"retain");state->cache_configured=1;
     }
-    pthread_mutex_lock(&session_mutex); task->next=session_tasks; session_tasks=task; pthread_mutex_unlock(&session_mutex);
-    return (Word)task;
+    metal_object_retain((Word)task);pthread_mutex_lock(&session_mutex);task->next=session_tasks;session_tasks=task;pthread_mutex_unlock(&session_mutex);
+    return metal_object_autorelease((Word)task);
 }
 static Word session_data_request(struct Session *session,const char *selector,Word request,Word completion) { return session_task_create(session,request,completion,0); }
 static Word session_data_request_basic(struct Session *session,const char *selector,Word request) { return session_data_request(session,selector,request,0); }
-static Word session_data_url(struct Session *session,const char *selector,Word url,Word completion) { return session_data_request(session,selector,request_basic(external_class("_OBJC_CLASS_$_NSURLRequest"),selector,url),completion); }
+static Word session_data_url(struct Session *session,const char *selector,Word url,Word completion) { Word request=request_basic(external_class("_OBJC_CLASS_$_NSURLRequest"),selector,url),task=session_data_request(session,selector,request,completion);metal_object_release(request);return task; }
 static Word session_data_url_basic(struct Session *session,const char *selector,Word url) { return session_data_url(session,selector,url,0); }
 static Word session_download_request(struct Session *session,const char *selector,Word request,Word completion) { return session_task_create(session,request,completion,2); }
 static Word session_download_request_basic(struct Session *session,const char *selector,Word request) { return session_download_request(session,selector,request,0); }
-static Word session_download_url(struct Session *session,const char *selector,Word url,Word completion) { return session_download_request(session,selector,request_basic(external_class("_OBJC_CLASS_$_NSURLRequest"),selector,url),completion); }
+static Word session_download_url(struct Session *session,const char *selector,Word url,Word completion) { Word request=request_basic(external_class("_OBJC_CLASS_$_NSURLRequest"),selector,url),task=session_download_request(session,selector,request,completion);metal_object_release(request);return task; }
 static Word session_download_url_basic(struct Session *session,const char *selector,Word url) { return session_download_url(session,selector,url,0); }
 static Word session_download_resume(struct Session *session,const char *selector,Word data) {
     struct SessionTask *task=(void *)session_task_create(session,0,0,2);
@@ -263,8 +329,10 @@ static Word session_upload(struct Session *session,const char *selector,Word req
     struct Request *copy=(void *)request_copy((void *)request,"copy");
     int file=strstr(selector,"fromFile:")!=NULL;
     Word data=file ? data_url(external_class("_OBJC_CLASS_$_NSData"),selector,(void *)source) : source;
-    copy->body=data; copy->body_stream=0;
+    request_set_body(copy,"setHTTPBody:",data);
     struct SessionTask *task=(void *)session_task_create(session,(Word)copy,completion,1);
+    metal_object_release((Word)copy);
+    if(file && data)metal_object_release(owned_data_adopt(data));
     if (file && !data) task->creation_error=session_error(-1100,"The upload file does not exist");
     return (Word)task;
 }
@@ -288,8 +356,8 @@ static void session_task_resume(struct SessionTask *task) {
     struct ConnectionState *state=connection_state(task->connection);
     if (!state->started) connection_start(task->connection);
     else {
-        JNIEnv *env=attached_environment("NSURLSession resume"); jclass type=(*env)->GetObjectClass(env,activity);
-        jmethodID resume=(*env)->GetMethodID(env,type,"suspendConnection","(JZ)V"); (*env)->CallVoidMethod(env,activity,resume,(jlong)state,JNI_FALSE); (*env)->DeleteLocalRef(env,type);
+        JNIEnv *env=attached_environment("NSURLSession resume"); jclass type=host_class_local(env);
+        jmethodID resume=(*env)->GetStaticMethodID(env,type,"suspendConnection","(JZ)V"); (*env)->CallStaticVoidMethod(env,host_activity_class,resume,(jlong)state,JNI_FALSE); (*env)->DeleteLocalRef(env,type);
     }
 }
 static void session_task_suspend(struct SessionTask *task) {
@@ -297,8 +365,8 @@ static void session_task_suspend(struct SessionTask *task) {
     if (task->state>=2) { pthread_mutex_unlock(&session_mutex); return; }
     ++task->suspensions; task->state=1; pthread_mutex_unlock(&session_mutex);
     if (task->connection && connection_state(task->connection)->started) {
-        JNIEnv *env=attached_environment("NSURLSession suspend"); jclass type=(*env)->GetObjectClass(env,activity);
-        jmethodID suspend=(*env)->GetMethodID(env,type,"suspendConnection","(JZ)V"); (*env)->CallVoidMethod(env,activity,suspend,(jlong)connection_state(task->connection),JNI_TRUE); (*env)->DeleteLocalRef(env,type);
+        JNIEnv *env=attached_environment("NSURLSession suspend"); jclass type=host_class_local(env);
+        jmethodID suspend=(*env)->GetStaticMethodID(env,type,"suspendConnection","(JZ)V"); (*env)->CallStaticVoidMethod(env,host_activity_class,suspend,(jlong)connection_state(task->connection),JNI_TRUE); (*env)->DeleteLocalRef(env,type);
     }
 }
 static void session_task_cancel_resume(struct SessionTask *task,const char *selector,Word block) { session_cancel(task); if (block) ((void (*)(Word,Word))read_word(block+16))(block,0); }
@@ -319,14 +387,16 @@ static float session_task_priority(struct SessionTask *task) { return task->prio
 static void session_task_set_priority(struct SessionTask *task,const char *selector,float priority) { task->priority=fmaxf(0,fminf(1,priority)); }
 static void session_task_description(struct SessionTask *task,const char *selector,Word value) { task->description=value ? text_copy(value,"copy") : 0; }
 static void session_invalidate(struct Session *session,const char *selector) {
-    pthread_mutex_lock(&session_mutex); session->invalidated=1; struct SessionTask *head=session_tasks; pthread_mutex_unlock(&session_mutex);
-    if (!strcmp(selector,"invalidateAndCancel")) for (struct SessionTask *task=head;task;task=task->next) if (task->session==session) session_cancel(task);
+    struct Sequence *tasks=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));
+    pthread_mutex_lock(&session_mutex);session->invalidated=1;
+    for(struct SessionTask *task=session_tasks;task;task=task->next)if(task->session==session)sequence_add(tasks,selector,(Word)task);pthread_mutex_unlock(&session_mutex);
+    if(!strcmp(selector,"invalidateAndCancel"))for(size_t i=0;i<tasks->count;++i)session_cancel((void *)tasks->items[i]);sequence_destroy(tasks);
     session_check_invalidated(session);
 }
 static void session_enumerate(struct Session *session,const char *selector,Word block) {
     if (!block) return;
     struct SessionEvent *event=calloc(1,sizeof(*event)); if (!event) stop("Allocation failed",selector);
-    event->session=session; event->kind=!strcmp(selector,"getAllTasksWithCompletionHandler:") ? 9 : 8; event->first=(Word)_Block_copy((void *)block); session_emit(event);
+    event->session=(void *)metal_object_retain((Word)session);event->kind=!strcmp(selector,"getAllTasksWithCompletionHandler:") ? 9 : 8;event->first=(Word)_Block_copy((void *)block);session_emit(event);
 }
 JNIEXPORT jlongArray JNICALL HOST_JNI(HttpTransport_settings)(JNIEnv *env,jclass cls,jlong token) {
     struct ConnectionState *connection=(void *)token; struct SessionTask *task=(void *)connection->session_task;

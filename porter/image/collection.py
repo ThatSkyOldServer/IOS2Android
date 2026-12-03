@@ -1,9 +1,4 @@
-"""Link the IPA's real ARM64 dependency closure into one relocatable ELF arena.
-
-Each Mach-O keeps its native segment spacing and its own dyld identity. Binds
-use their original library ordinals; embedded definitions never become host
-placeholder classes. System imports continue through the generic bridge.
-"""
+"""Link ARM64 dependencies while preserving segment spacing and library ordinals."""
 import json
 import posixpath
 import struct

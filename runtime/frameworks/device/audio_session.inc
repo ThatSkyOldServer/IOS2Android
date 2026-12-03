@@ -17,9 +17,9 @@ static Word audio_session_set_category_options(Word object,const char *selector,
 }
 static Word audio_session_configure(int property,double value,const char *selector,Word *error) {
     JNIEnv *env=attached_environment(selector);
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID configure=(*env)->GetMethodID(env,type,"audioSessionConfigure","(ID)I");
-    int code=(*env)->CallIntMethod(env,activity,configure,(jint)property,(jdouble)value);
+    int code=host_call_int(env,configure,(jint)property,(jdouble)value);
     (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env); code=-50; }
     return audio_session_error(selector,error,code);
@@ -38,9 +38,9 @@ static double audio_session_value(Word object,const char *selector) {
         !strcmp(selector,"IOBufferDuration") ? 2 : !strcmp(selector,"secondaryAudioShouldBeSilencedHint") ? 8 : !strcmp(selector,"isOtherAudioPlaying") ? 3 :
         !strcmp(selector,"preferredSampleRate") ? 4 : !strcmp(selector,"preferredIOBufferDuration") ? 5 : !strcmp(selector,"preferredOutputNumberOfChannels") ? 6 : 7;
     JNIEnv *env=attached_environment(selector);
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,type,"audioSessionProperty","(I)D");
-    double value=(*env)->CallDoubleMethod(env,activity,method,(jint)property);
+    double value=host_call_double(env,method,(jint)property);
     (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env); stop("Android audio property failed",selector); }
     return value;
@@ -49,9 +49,9 @@ static Word audio_session_integer(Word object,const char *selector) { return (Wo
 static float audio_session_volume(Word object,const char *selector) { return (float)audio_session_value(object,selector); }
 static Word audio_session_route(Word object,const char *selector) {
     JNIEnv *env=attached_environment(selector);
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,type,"audioSessionRoute","()[[Ljava/lang/String;");
-    jobjectArray devices=(*env)->CallObjectMethod(env,activity,method);
+    jobjectArray devices=host_call_object(env,method);
     (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env); stop("Android audio route failed",selector); }
     Word outputs=sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));

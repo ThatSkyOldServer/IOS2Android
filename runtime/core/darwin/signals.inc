@@ -1,6 +1,4 @@
-/* Darwin signal numbers, mask bits, action flags and stack layout differ from
- * Bionic. SA_SIGINFO requires a Darwin ucontext bridge and reports ENOTSUP
- * until that bridge exists; it must never receive a Linux context by accident. */
+/* Translate Darwin signal values; reject SA_SIGINFO until Darwin ucontext is supported. */
 static int native_signal_number(int number) {
     static const int map[32]={0,SIGHUP,SIGINT,SIGQUIT,SIGILL,SIGTRAP,SIGABRT,0,SIGFPE,SIGKILL,SIGBUS,SIGSEGV,SIGSYS,
         SIGPIPE,SIGALRM,SIGTERM,SIGURG,SIGSTOP,SIGTSTP,SIGCONT,SIGCHLD,SIGTTIN,SIGTTOU,SIGIO,SIGXCPU,SIGXFSZ,
@@ -102,8 +100,7 @@ static int guest_pthread_kill(pthread_t thread,int number) {
     pthread_mutex_unlock(&thread_records_lock);
     return darwin_pthread_error(error);
 }
-/* Foundation owns the guest uncaught-exception callback independently of
- * POSIX signal handlers. This registration does not translate exception ABI. */
+/* Foundation exception handlers are independent of POSIX signal handlers. */
 static Word uncaught_exception_handler;
 static Word guest_get_uncaught_exception_handler(void) {
     return __atomic_load_n(&uncaught_exception_handler,__ATOMIC_ACQUIRE);

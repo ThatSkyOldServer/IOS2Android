@@ -3,6 +3,14 @@ struct TextView { const uint16_t *units; uint16_t *owned; size_t length; };
 struct TextCache { Word object; char *bytes; struct TextCache *next; };
 static struct TextCache *constant_text_cache;
 static pthread_mutex_t text_cache_lock=PTHREAD_MUTEX_INITIALIZER;
+struct GuestRange;
+static Word string_length(Word,const char *),utf8_pointer(Word,const char *);
+static uint16_t text_character(Word,const char *,size_t);
+static void text_get_characters(Word,const char *,uint16_t *,struct GuestRange);
+static int host_string_layout(Word object) {
+    Word cls=read_word(object);
+    return cls==external_class("_OBJC_CLASS_$_NSString") || cls==external_class("_OBJC_CLASS_$_NSMutableString");
+}
 
 static int decode_utf8(const unsigned char **position,const unsigned char *end,uint32_t *value) {
     const unsigned char *p=*position;
@@ -53,6 +61,24 @@ static int32_t utf8_next_safe(const uint8_t *bytes,int32_t *position,int32_t len
 
 static struct TextView text_view(Word object,const char *operation) {
     if (!object) stop("Nil string",operation);
+    if (!host_string_layout(object)) {
+        Word cls=read_word(object);
+        if (!class_inherits(cls,external_class("_OBJC_CLASS_$_NSString"))) stop("Expected NSString",operation);
+        Method length_method=lookup(cls,"length"),characters=lookup(cls,"getCharacters:range:"),character=lookup(cls,"characterAtIndex:");
+        if (characters==(Method)text_get_characters) characters=NULL;
+        if (character==(Method)text_character) character=NULL;
+        if (!length_method || length_method==(Method)string_length || (!characters && !character)) stop("Missing NSString subclass primitives",operation);
+        size_t length=length_method(object,"length",0,0,0,0);
+        if (length>SIZE_MAX/sizeof(uint16_t)-1) stop("String too large",operation);
+        uint16_t *units=malloc((length+1)*sizeof(*units));
+        if (!units) stop("Allocation failed",operation);
+        if (characters) {
+            struct NativeTextRange { size_t location,length; } range={0,length};
+            ((void (*)(Word,const char *,uint16_t *,struct NativeTextRange))characters)(object,"getCharacters:range:",units,range);
+        } else for (size_t i=0;i<length;++i) units[i]=(uint16_t)character(object,"characterAtIndex:",i,0,0,0);
+        units[length]=0;
+        return (struct TextView){units,units,length};
+    }
     Word flags=read_word(object+8);
     size_t size=read_word(object+24);
     const void *data=(void *)read_word(object+16);
@@ -117,6 +143,15 @@ static char *text_utf8(const uint16_t *units,size_t length,size_t *byte_count) {
 
 static const char *string_bytes(Word object,const char *operation) {
     if (!object) stop("Nil string",operation);
+    if (!host_string_layout(object)) {
+        Word cls=read_word(object);
+        if (!class_inherits(cls,external_class("_OBJC_CLASS_$_NSString"))) stop("Expected NSString",operation);
+        Method native=lookup(cls,"UTF8String");
+        if (!native || native==(Method)utf8_pointer) stop("Missing NSString subclass UTF8String",operation);
+        const char *bytes=(void *)native(object,"UTF8String",0,0,0,0);
+        if (!bytes) stop("String cannot be encoded as UTF-8",operation);
+        return bytes;
+    }
     if (read_word(object+8)==0x7c8) {
         const char *bytes=(void *)read_word(object+16);
         if (!bytes || strlen(bytes)!=read_word(object+24)) stop("Unsupported C string contents",operation);

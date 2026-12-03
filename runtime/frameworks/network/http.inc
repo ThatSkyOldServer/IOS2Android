@@ -192,13 +192,13 @@ static long core_http_status(Word object) { struct CoreHttpMessage *m=core_http_
 static Word core_http_copy_headers(Word object) {
     struct CoreHttpMessage *m=core_http_check(object); if (!m->complete || m->failed) return 0;
     struct GuestMap *map=(void *)empty_map(external_class("_OBJC_CLASS_$_NSDictionary"));
-    if (m->count) {
-        if (m->count>SIZE_MAX/sizeof(*map->entries)) stop("Too many HTTP headers","CFHTTPMessageCopyAllHeaderFields");
-        map->entries=calloc(m->count,sizeof(*map->entries)); if (!map->entries) stop("Allocation failed","HTTP header dictionary");
-        map->count=map->capacity=m->count;
-         
-        for (size_t i=0;i<m->count;++i) map->entries[i]=(struct MapEntry){copy_string(m->headers[i].name),
-            text_decode(external_class("_OBJC_CLASS_$_NSString"),m->headers[i].value,strlen(m->headers[i].value),m->headers[i].encoding)};
+    map_reserve(map,m->count,"CFHTTPMessageCopyAllHeaderFields");
+    for (size_t i=0;i<m->count;++i) {
+        Word key=copy_string(m->headers[i].name);
+        Word value=text_decode(external_class("_OBJC_CLASS_$_NSString"),m->headers[i].value,strlen(m->headers[i].value),m->headers[i].encoding);
+        if (!value) { dictionary_reference(key,"release"); map_destroy(map); return 0; }
+        map_set(map,"CFHTTPMessageCopyAllHeaderFields",value,key);
+        dictionary_reference(key,"release"); dictionary_reference(value,"release");
     }
     return (Word)map;
 }
@@ -247,7 +247,7 @@ static void core_http_set_body(Word object,struct HostObject *data) {
     struct CoreHttpMessage *m=core_http_check(object);
     if (!m->complete || m->failed) stop("HTTP body set before a valid header","CFHTTPMessageSetBody");
     m->size=m->header_end;
-    if (data && !core_http_buffer(m,(void *)data_buffer(data),data->content[0])) stop("HTTP body too large","CFHTTPMessageSetBody");
+    if(data){struct DataView bytes=data_view((Word)data,"CFHTTPMessageSetBody");if(!core_http_buffer(m,bytes.bytes,bytes.length))stop("HTTP body too large","CFHTTPMessageSetBody");}
 }
 static Word core_http_copy_version(Word object) { const char *s=core_http_check(object)->version; return s ? copy_string(s) : 0; }
 static Word core_http_copy_method(Word object) { struct CoreHttpMessage *m=core_http_check(object); return m->request && m->method ? copy_string(m->method) : 0; }
@@ -285,8 +285,8 @@ static Word proxy_settings(void) {
     JNIEnv *env=attached_environment("System proxy settings");
     static jmethodID query;
     jmethodID method=__atomic_load_n(&query,__ATOMIC_ACQUIRE);
-    if(!method){jclass cls=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,cls,"systemProxySettings","()Ljava/lang/String;");(*env)->DeleteLocalRef(env,cls);__atomic_store_n(&query,method,__ATOMIC_RELEASE);}
-    jstring json=method ? (*env)->CallObjectMethod(env,activity,method) : NULL;
+    if(!method){jclass cls=host_class_local(env);method=(*env)->GetMethodID(env,cls,"systemProxySettings","()Ljava/lang/String;");(*env)->DeleteLocalRef(env,cls);__atomic_store_n(&query,method,__ATOMIC_RELEASE);}
+    jstring json=method ? host_call_object(env,method) : NULL;
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);if(json)(*env)->DeleteLocalRef(env,json);return 0;}
     if(!json)return 0;
     const char *bytes=(*env)->GetStringUTFChars(env,json,NULL);
@@ -400,10 +400,10 @@ static Word cookie_storage_init(Word object) {
 static Word cookie_storage_transport(Word object,const char *operation,Word payload) {
     JNIEnv *env=attached_environment("Cookie storage");static jmethodID command;
     jmethodID method=__atomic_load_n(&command,__ATOMIC_ACQUIRE);
-    if(!method){jclass cls=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,cls,"cookieCommand","(JLjava/lang/String;Ljava/lang/String;)Ljava/lang/String;");(*env)->DeleteLocalRef(env,cls);__atomic_store_n(&command,method,__ATOMIC_RELEASE);}
+    if(!method){jclass cls=host_class_local(env);method=(*env)->GetStaticMethodID(env,cls,"cookieCommand","(JLjava/lang/String;Ljava/lang/String;)Ljava/lang/String;");(*env)->DeleteLocalRef(env,cls);__atomic_store_n(&command,method,__ATOMIC_RELEASE);}
     Word encoded=json_encode(0,"Cookie storage",payload,0,NULL);struct HostObject *bytes=(void *)encoded;
     jstring data=http_java_string(env,text_decode(external_class("_OBJC_CLASS_$_NSString"),(void *)data_buffer(bytes),bytes->content[0],4)),action=(*env)->NewStringUTF(env,operation);
-    jstring result=(*env)->CallObjectMethod(env,activity,method,(jlong)cookie_storage_init(object),action,data);
+    jstring result=(*env)->CallStaticObjectMethod(env,host_activity_class,method,(jlong)cookie_storage_init(object),action,data);
     (*env)->DeleteLocalRef(env,action);(*env)->DeleteLocalRef(env,data);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);if(result)(*env)->DeleteLocalRef(env,result);stop("Cookie storage operation failed",operation);}
     Word answer=result ? encoded_string(string_from_java(env,result,"Cookie storage"),"Cookie storage",4) : 0;
@@ -491,140 +491,8 @@ static Word cookie_request_headers(Word cls,const char *selector,struct Sequence
     if (failed) { free(text); stop("Cookie header serialization failed",selector); }
     map_set(headers,selector,copy_string(text),copy_string("Cookie")); free(text); return (Word)headers;
 }
-struct CachedResponse { Word isa,response,data,info,policy; };
-struct ResponseCacheEntry { Word key,value; uint64_t hash; size_t memory,disk; struct ResponseCacheEntry *previous,*next; };
-struct ResponseCache { Word object; size_t memory_capacity,disk_capacity,memory_used,disk_used; char *directory; pthread_mutex_t mutex; struct ResponseCacheEntry *first,*last; };
-static Word shared_response_cache;
-static pthread_mutex_t shared_cache_mutex=PTHREAD_MUTEX_INITIALIZER;
-#define CACHE_LOCK(c) \
-    pthread_mutex_lock(&(c)->mutex); \
-    struct GuestCallBoundary cache_boundary={.previous=active_guest_call_boundary}; \
-    active_guest_call_boundary=&cache_boundary; \
-    if(setjmp(cache_boundary.environment)){ \
-        active_guest_call_boundary=cache_boundary.previous;pthread_mutex_unlock(&(c)->mutex); \
-        char failure[sizeof(status)];memcpy(failure,status,sizeof(failure));stop("URL cache operation failed",failure); \
-    }
-#define CACHE_UNLOCK(c) active_guest_call_boundary=cache_boundary.previous;pthread_mutex_unlock(&(c)->mutex)
-static Word cached_response_init(Word object,const char *selector,Word response,Word data,Word info,Word policy) {
-    if(!response || !data || policy>2)stop("Invalid cached response",selector);
-    struct CachedResponse *r=(void *)object;r->response=cf_retain(response);r->data=data_copy(data,"copy");r->info=info ? map_copy((void *)info,"copy") : 0;r->policy=policy;return object;
-}
-static Word cached_response_init_plain(Word object,const char *selector,Word response,Word data) { return cached_response_init(object,selector,response,data,0,0); }
-static Word cached_response_property(struct CachedResponse *r,const char *selector) { return !strcmp(selector,"response") ? r->response : !strcmp(selector,"data") ? r->data : !strcmp(selector,"userInfo") ? r->info : r->policy; }
-static Word cache_request_key(Word object) {
-    struct Request *r=(void *)object;if(!r || !r->url || r->body_stream)return 0;
-    struct GuestMap *key=(void *)empty_map(external_class("_OBJC_CLASS_$_NSDictionary"));
-    map_set(key,"Cache request",url_absolute((void *)r->url,"Cache request"),copy_string("url"));map_set(key,"Cache request",r->method,copy_string("method"));
-    if(r->headers)map_set(key,"Cache request",r->headers,copy_string("headers"));if(r->body)map_set(key,"Cache request",r->body,copy_string("body"));
-    return property_list_encode(0,"Cache request",(Word)key,200,0,NULL);
-}
-static uint64_t cache_key_hash(Word object) { struct HostObject *data=(void *)object;const unsigned char *p=(void *)data_buffer(data);uint64_t hash=14695981039346656037ULL;for(size_t i=0;i<data->content[0];++i)hash=(hash^p[i])*1099511628211ULL;return hash; }
-static int cache_key_equal(Word a,Word b) { return a && b && read_word(a+8)==read_word(b+8) && !memcmp((void *)data_buffer((void *)a),(void *)data_buffer((void *)b),read_word(a+8)); }
-static Word cache_filename(struct ResponseCache *cache,uint64_t hash) { char file[32];snprintf(file,sizeof(file),"%016llx.cache",(unsigned long long)hash);return append_path(copy_string(cache->directory),"URLCache",copy_string(file)); }
-static struct ResponseCache *response_cache(Word object) { struct HostObject *o=(void *)object;if(!o || !o->content[0])stop("Uninitialized URL cache","NSURLCache");return (void *)o->content[0]; }
-static void cache_unlink_entry(struct ResponseCache *c,struct ResponseCacheEntry *e) {
-    if(e->previous)e->previous->next=e->next;else c->first=e->next;if(e->next)e->next->previous=e->previous;else c->last=e->previous;
-    c->memory_used-=e->memory;c->disk_used-=e->disk;if(e->disk)unlink(string_bytes(cache_filename(c,e->hash),"URLCache eviction"));
-    if(e->key)cf_release(e->key);if(e->value)cf_release(e->value);free(e);
-}
-static void cache_touch(struct ResponseCache *c,struct ResponseCacheEntry *e) {
-    if(c->first==e)return;if(e->previous)e->previous->next=e->next;else c->first=e->next;if(e->next)e->next->previous=e->previous;else c->last=e->previous;
-    e->previous=NULL;e->next=c->first;if(c->first)c->first->previous=e;else c->last=e;c->first=e;
-}
-static void cache_trim(struct ResponseCache *c) {
-    for(struct ResponseCacheEntry *e=c->last,*previous;e && (c->memory_used>c->memory_capacity || c->disk_used>c->disk_capacity);e=previous) {
-        previous=e->previous;
-        if(c->memory_used>c->memory_capacity && e->memory){c->memory_used-=e->memory;e->memory=0;Word value=e->value;e->value=0;if(value)cf_release(value);}
-        if(c->disk_used>c->disk_capacity && e->disk){unlink(string_bytes(cache_filename(c,e->hash),"URLCache eviction"));c->disk_used-=e->disk;e->disk=0;}
-        if(!e->memory && !e->disk)cache_unlink_entry(c,e);
-    }
-}
-static Word cache_decode_response(Word encoded) {
-    struct GuestMap *map=(void *)property_list_decode(0,"URLCache response",(void *)encoded,0,NULL,NULL);if(!map)return 0;
-    Word url=map_get(map,"URLCache",copy_string("url")),data=map_get(map,"URLCache",copy_string("data"));if(!url || !data)return 0;
-    struct HttpResponse *response=calloc(1,sizeof(*response));if(!response)stop("Allocation failed","URLCache response");
-    response->isa=external_class("_OBJC_CLASS_$_NSHTTPURLResponse");response->url=url_from_string(external_class("_OBJC_CLASS_$_NSURL"),"URLCache",url);
-    response->headers=map_get(map,"URLCache",copy_string("headers"));response->mime=map_get(map,"URLCache",copy_string("mime"));response->encoding=map_get(map,"URLCache",copy_string("encoding"));
-    response->status=numeric_integer((void *)map_get(map,"URLCache",copy_string("status")));response->length=numeric_integer((void *)map_get(map,"URLCache",copy_string("length")));
-    return cached_response_init(host_allocate(external_class("_OBJC_CLASS_$_NSCachedURLResponse")),"URLCache",(Word)response,data,map_get(map,"URLCache",copy_string("info")),0);
-}
-static Word cache_encode_response(struct CachedResponse *r) {
-    struct HttpResponse *response=(void *)r->response;struct GuestMap *map=(void *)empty_map(external_class("_OBJC_CLASS_$_NSDictionary"));
-    map_set(map,"URLCache",url_absolute((void *)response->url,"URLCache"),copy_string("url"));map_set(map,"URLCache",r->data,copy_string("data"));
-    map_set(map,"URLCache",number_integer(response->status),copy_string("status"));map_set(map,"URLCache",number_integer(response->length),copy_string("length"));
-    if(response->headers)map_set(map,"URLCache",response->headers,copy_string("headers"));if(response->mime)map_set(map,"URLCache",response->mime,copy_string("mime"));if(response->encoding)map_set(map,"URLCache",response->encoding,copy_string("encoding"));if(r->info)map_set(map,"URLCache",r->info,copy_string("info"));
-    return property_list_encode(0,"URLCache response",(Word)map,200,0,NULL);
-}
-static Word response_cache_init(Word object,const char *selector,size_t memory,size_t disk,Word path) {
-    struct ResponseCache *c=calloc(1,sizeof(*c));if(!c)stop("Allocation failed",selector);c->object=object;c->memory_capacity=memory;c->disk_capacity=disk;pthread_mutex_init(&c->mutex,NULL);
-    Word logical=path ? path : append_path(directory_path(13),selector,copy_string("URLCache"));const char *text=string_bytes(logical,selector);
-    if(*text!='/')logical=append_path(directory_path(13),selector,logical);
-    c->directory=native_path(string_bytes(logical,selector));if(!c->directory || !writable_sandbox_path(c->directory)){free(c->directory);pthread_mutex_destroy(&c->mutex);free(c);stop("Invalid cache directory",selector);}
-    ((struct HostObject *)object)->content[0]=(Word)c;
-    if(disk) {
-        Word location=copy_string(c->directory);if(!manager_create_path((Word)&file_manager,selector,location,1,0,NULL))stop("Cannot create cache directory",selector);
-        DIR *folder=opendir(c->directory);if(folder){struct dirent *item;while((item=readdir(folder))){if(strlen(item->d_name)!=22 || strcmp(item->d_name+16,".cache"))continue;char *end;uint64_t hash=strtoull(item->d_name,&end,16);if(end!=item->d_name+16)continue;
-            Word file=cache_filename(c,hash);struct stat st;if(stat(string_bytes(file,selector),&st) || !S_ISREG(st.st_mode) || st.st_size<=0)continue;
-            struct ResponseCacheEntry *e=calloc(1,sizeof(*e));if(!e)stop("Allocation failed",selector);e->hash=hash;e->disk=st.st_size;e->previous=c->last;if(c->last)c->last->next=e;else c->first=e;c->last=e;c->disk_used+=e->disk;
-        }closedir(folder);}
-        cache_trim(c);
-    }
-    return object;
-}
-static Word response_cache_shared(Word cls,const char *selector) {
-    pthread_mutex_lock(&shared_cache_mutex);Word object=shared_response_cache;pthread_mutex_unlock(&shared_cache_mutex);if(object)return object;
-    Word created=response_cache_init(host_allocate(cls),selector,4*1024*1024,20*1024*1024,0);
-    pthread_mutex_lock(&shared_cache_mutex);if(!shared_response_cache)shared_response_cache=created;object=shared_response_cache;pthread_mutex_unlock(&shared_cache_mutex);return object;
-}
-static void response_cache_set_shared(Word cls,const char *selector,Word cache) { pthread_mutex_lock(&shared_cache_mutex);shared_response_cache=cache;pthread_mutex_unlock(&shared_cache_mutex); }
-static Word response_cache_get(Word object,const char *selector,Word request) {
-    Word key=cache_request_key(request);if(!key)return 0;uint64_t hash=cache_key_hash(key);struct ResponseCache *c=response_cache(object);Word result=0;
-    CACHE_LOCK(c);
-    for(struct ResponseCacheEntry *e=c->first;e;e=e->next)if(e->hash==hash) {
-        Word record=0;if(!e->value && e->disk){Word bytes=data_from_file(external_class("_OBJC_CLASS_$_NSData"),selector,cache_filename(c,hash));record=bytes ? property_list_decode(0,selector,(void *)bytes,0,NULL,NULL) : 0;if(record && !e->key)e->key=map_get((void *)record,selector,copy_string("key"));}
-        if(!cache_key_equal(e->key,key))continue;
-        result=e->value;if(!result && record)result=cache_decode_response(map_get((void *)record,selector,copy_string("value")));
-        if(result){cf_retain(result);cache_touch(c,e);size_t amount=read_word(((struct CachedResponse *)result)->data+8);if(amount<SIZE_MAX-sizeof(struct CachedResponse))amount+=sizeof(struct CachedResponse);else amount=SIZE_MAX;if(!e->value && amount<=c->memory_capacity && amount<=SIZE_MAX-c->memory_used){e->value=cf_retain(result);e->memory=amount;c->memory_used+=amount;cache_trim(c);}}break;
-    }
-    CACHE_UNLOCK(c);cf_release(key);return result;
-}
-static void response_cache_store(Word object,const char *selector,Word value,Word request) {
-    if(!value)return;Word key=cache_request_key(request);if(!key)return;struct CachedResponse *r=(void *)value;struct ResponseCache *c=response_cache(object);uint64_t hash=cache_key_hash(key);size_t amount=read_word(r->data+8);if(amount<SIZE_MAX-sizeof(*r))amount+=sizeof(*r);else amount=SIZE_MAX;
-    Word encoded=r->policy==0 && c->disk_capacity ? cache_encode_response(r) : 0;
-    CACHE_LOCK(c);
-    for(struct ResponseCacheEntry *e=c->first,*next;e;e=next){next=e->next;if(e->hash==hash)cache_unlink_entry(c,e);}
-    if(r->policy==2){CACHE_UNLOCK(c);cf_release(key);return;}
-    struct ResponseCacheEntry *e=calloc(1,sizeof(*e));if(!e)stop("Allocation failed",selector);e->key=key;e->hash=hash;
-    if(amount<=c->memory_capacity && amount<=SIZE_MAX-c->memory_used){e->value=value;e->memory=amount;c->memory_used+=amount;cf_retain(value);}
-    if(encoded){struct GuestMap *record=(void *)empty_map(external_class("_OBJC_CLASS_$_NSDictionary"));map_set(record,selector,key,copy_string("key"));map_set(record,selector,encoded,copy_string("value"));Word bytes=property_list_encode(0,selector,(Word)record,200,0,NULL);
-        if(bytes && read_word(bytes+8)<=c->disk_capacity && data_write_file((void *)bytes,selector,cache_filename(c,hash),1,NULL)){e->disk=read_word(bytes+8);c->disk_used+=e->disk;}}
-    e->next=c->first;if(c->first)c->first->previous=e;else c->last=e;c->first=e;
-    if(!e->memory && !e->disk)cache_unlink_entry(c,e);
-    cache_trim(c);
-    CACHE_UNLOCK(c);
-}
-static void response_cache_remove(Word object,const char *selector,Word request) {
-    struct ResponseCache *c=response_cache(object);Word key=request ? cache_request_key(request) : 0;uint64_t hash=key ? cache_key_hash(key) : 0;
-    CACHE_LOCK(c);for(struct ResponseCacheEntry *e=c->first,*next;e;e=next){next=e->next;if(!request || (key && e->hash==hash))cache_unlink_entry(c,e);}CACHE_UNLOCK(c);if(key)cf_release(key);
-}
-static void response_cache_clear(Word object,const char *selector) { response_cache_remove(object,selector,0); }
-static Word response_cache_capacity(Word object,const char *selector) { struct ResponseCache *c=response_cache(object);pthread_mutex_lock(&c->mutex);Word value=!strcmp(selector,"memoryCapacity") ? c->memory_capacity : !strcmp(selector,"diskCapacity") ? c->disk_capacity : !strcmp(selector,"currentMemoryUsage") ? c->memory_used : c->disk_used;pthread_mutex_unlock(&c->mutex);return value; }
-static void response_cache_set_capacity(Word object,const char *selector,size_t size) { struct ResponseCache *c=response_cache(object);CACHE_LOCK(c);if(!strcmp(selector,"setMemoryCapacity:"))c->memory_capacity=size;else c->disk_capacity=size;cache_trim(c);CACHE_UNLOCK(c); }
-#undef CACHE_LOCK
-#undef CACHE_UNLOCK
-static Method response_cache_method(Word object,const char *selector,const char *receiver,int class_receiver) {
-    if(!receiver)return NULL;
-    if(!strcmp(receiver,"_OBJC_CLASS_$_NSCachedURLResponse") && !class_receiver){if(!strcmp(selector,"initWithResponse:data:userInfo:storagePolicy:"))return (Method)cached_response_init;if(!strcmp(selector,"initWithResponse:data:"))return (Method)cached_response_init_plain;
-        if(!strcmp(selector,"response") || !strcmp(selector,"data") || !strcmp(selector,"userInfo") || !strcmp(selector,"storagePolicy"))return (Method)cached_response_property;if(!strcmp(selector,"copy") || !strcmp(selector,"copyWithZone:"))return (Method)identity;}
-    if(!strcmp(receiver,"_OBJC_CLASS_$_NSURLCache")) {
-        if(class_receiver){if(!strcmp(selector,"sharedURLCache"))return (Method)response_cache_shared;if(!strcmp(selector,"setSharedURLCache:"))return (Method)response_cache_set_shared;}
-        else {if(!strcmp(selector,"initWithMemoryCapacity:diskCapacity:diskPath:"))return (Method)response_cache_init;if(!strcmp(selector,"cachedResponseForRequest:"))return (Method)response_cache_get;if(!strcmp(selector,"storeCachedResponse:forRequest:"))return (Method)response_cache_store;
-            if(!strcmp(selector,"removeCachedResponseForRequest:"))return (Method)response_cache_remove;if(!strcmp(selector,"removeAllCachedResponses"))return (Method)response_cache_clear;
-            if(!strcmp(selector,"memoryCapacity") || !strcmp(selector,"diskCapacity") || !strcmp(selector,"currentMemoryUsage") || !strcmp(selector,"currentDiskUsage"))return (Method)response_cache_capacity;
-            if(!strcmp(selector,"setMemoryCapacity:") || !strcmp(selector,"setDiskCapacity:"))return (Method)response_cache_set_capacity;}
-    }
-    return NULL;
-}
+#include "response_cache.inc"
+#include "http_cache_bridge.inc"
 static Method cookie_method(Word object,const char *selector,const char *receiver,int class_receiver) {
     if (!receiver || strcmp(receiver,"_OBJC_CLASS_$_NSHTTPCookie")) return NULL;
     if (class_receiver) {

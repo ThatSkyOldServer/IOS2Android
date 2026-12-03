@@ -19,23 +19,26 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 final class CredentialStore {
-    private static final String ALIAS = BuildProfile.KEYCHAIN_ALIAS;
-    private static final byte[] AAD = BuildProfile.KEYCHAIN_AAD.getBytes(StandardCharsets.UTF_8);
+    private final String alias;
+    private final byte[] aad;
     private final AtomicFile file;
     private final KeyguardManager lock;
     private final UserManager user;
     CredentialStore(Context context) {
-        file = new AtomicFile(new File(context.getNoBackupFilesDir(), "generic-passwords.aesgcm"));
+        this(context,new File(context.getNoBackupFilesDir(), "generic-passwords.aesgcm"),BuildProfile.KEYCHAIN_ALIAS,BuildProfile.KEYCHAIN_AAD.getBytes(StandardCharsets.UTF_8));
+    }
+    CredentialStore(Context context,File path,String alias,byte[] aad) {
+        file = new AtomicFile(path);this.alias=alias;this.aad=aad.clone();
         lock = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
         user = context.getSystemService(UserManager.class);
     }
     private SecretKey key(boolean create) throws GeneralSecurityException, IOException {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        if (store.containsAlias(ALIAS)) return (SecretKey) store.getKey(ALIAS, null);
+        if (store.containsAlias(alias)) return (SecretKey) store.getKey(alias, null);
         if (!create) throw new GeneralSecurityException("Keychain encryption key is unavailable");
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-        generator.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+        generator.init(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256).build());
         return generator.generateKey();
@@ -48,13 +51,13 @@ final class CredentialStore {
         if (size < 12 || size > 32 || size + 18 > encoded.length) throw new IOException("Invalid keychain nonce");
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, key(false), new GCMParameterSpec(128, encoded, 2, size));
-        cipher.updateAAD(AAD);
+        cipher.updateAAD(aad);
         return cipher.doFinal(encoded, 2 + size, encoded.length - 2 - size);
     }
     synchronized void write(byte[] data) throws GeneralSecurityException, IOException {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key(true));
-        cipher.updateAAD(AAD);
+        cipher.updateAAD(aad);
         byte[] nonce = cipher.getIV(), encrypted = cipher.doFinal(data);
         byte[] encoded = ByteBuffer.allocate(2 + nonce.length + encrypted.length).put((byte) 1).put((byte) nonce.length).put(nonce).put(encrypted).array();
         FileOutputStream output = file.startWrite();

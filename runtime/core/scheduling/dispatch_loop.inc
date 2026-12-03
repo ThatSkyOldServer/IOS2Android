@@ -28,10 +28,10 @@ static int drain_android_dispatch(int fd,int events,void *context) {
     may_unwind=0;
     if (failed) {
         JNIEnv *env=attached_environment("Main dispatch failure");
-        jclass type=(*env)->GetObjectClass(env,activity);
+        jclass type=host_class_local(env);
         jmethodID report=(*env)->GetMethodID(env,type,"guestFailure","(Ljava/lang/String;)V");
         jstring text=(*env)->NewStringUTF(env,status);
-        (*env)->CallVoidMethod(env,activity,report,text);
+        host_call_void(env,report,text);
         (*env)->DeleteLocalRef(env,text); (*env)->DeleteLocalRef(env,type);
         return 0;
     }

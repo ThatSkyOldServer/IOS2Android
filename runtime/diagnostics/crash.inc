@@ -1,6 +1,4 @@
-/* Exception-only output survives release log removal. Signal recording uses
- * fixed buffers and syscalls: no JNI, allocation, stdio, or loader locks. The
- * original Android signal action still receives the original ucontext. */
+/* Signal recording uses fixed buffers and syscalls, then forwards the original ucontext. */
 #include <link.h>
 #include <ucontext.h>
 
@@ -13,6 +11,7 @@ static struct sigaction crash_previous[NSIG];
 static unsigned crash_signal_active;
 static char crash_runtime_bytes[1024*1024],crash_signal_bytes[1024*1024];
 static pthread_mutex_t crash_runtime_mutex=PTHREAD_MUTEX_INITIALIZER;
+static void startup_stall_start(JNIEnv *,jstring);
 struct CrashOutput { char *bytes; size_t size,capacity; unsigned truncated; };
 struct CrashText { char bytes[2048]; size_t size; };
 static void crash_text(struct CrashText *text,const char *value) {
@@ -126,8 +125,7 @@ static void crash_signal(int number,siginfo_t *info,void *context) {
         if(previous->sa_flags&SA_SIGINFO)previous->sa_sigaction(number,info,context);
         else previous->sa_handler(number);
     } else {
-        /* A synchronous fault repeats at its original instruction after return.
-         * User-generated signals must be requeued after restoring the action. */
+        /* Synchronous faults repeat on return; requeue user signals after restoring their action. */
         sigaction(number,previous,NULL);
         if(!info || info->si_code<=0)syscall(SYS_tgkill,getpid(),syscall(SYS_gettid),number);
     }
@@ -181,6 +179,7 @@ JNIEXPORT jint JNICALL HOST_JNI(HostActivity_configureCrashLog)(JNIEnv *env,jcla
             syscall(SYS_close,crash_fd);crash_fd=-1;return error;
         }
     }
+    startup_stall_start(env,file);
     return 0;
 }
 static __attribute__((noinline)) void record_failure(const char *kind,const char *detail) {
@@ -200,3 +199,4 @@ static __attribute__((noinline)) void record_failure(const char *kind,const char
     (__android_log_write)(ANDROID_LOG_ERROR,"I2ACrash",text);
     errno=saved_errno;
 }
+#include "startup_stall.inc"

@@ -37,6 +37,12 @@ import java.util.function.IntConsumer;
 
 final class ModalPresenter extends Dialog {
     interface Edit { String replace(int field, String value); }
+    interface FieldEvents { void event(long field,int event,int width,int height);boolean touch(long field,android.view.MotionEvent event); }
+    private final java.util.HashMap<Long,AlertField> fields=new java.util.HashMap<>();
+    private static final class AlertField {
+        final EditText input;final LabelOverlay overlay;final TextInput ime;boolean syncing,touching;float left,right;
+        AlertField(EditText input,LabelOverlay overlay,TextInput ime){this.input=input;this.overlay=overlay;this.ime=ime;}
+    }
     private final Activity activity;
     private final ArrayList<Button> buttons = new ArrayList<>();
     private final int surface, foreground, muted, accent, fieldColor;
@@ -76,8 +82,12 @@ final class ModalPresenter extends Dialog {
     private LinearLayout.LayoutParams row(int top) {
         LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2); p.topMargin=dp(top); return p;
     }
+    ModalPresenter(Activity activity,int style,int cancel,String title,String message,String[] actions,boolean[] enabled,int[] styles,
+                   String[] values,String[] hints,int[] options,Edit edit,IntConsumer select){
+        this(activity,style,cancel,title,message,actions,enabled,styles,values,hints,options,new long[values.length],edit,null,select);
+    }
     ModalPresenter(Activity activity, int style, int cancel, String title, String message, String[] actions, boolean[] enabled, int[] styles,
-               String[] values, String[] hints, int[] options, Edit edit, IntConsumer select) {
+               String[] values, String[] hints, int[] options, long[] tokens, Edit edit, FieldEvents events, IntConsumer select) {
         super(activity, theme(activity,"HostDialogTheme"));
         this.activity=activity;
         sheet=style==0; cancelIndex=cancel; this.select=select;
@@ -98,31 +108,50 @@ final class ModalPresenter extends Dialog {
         }
         for (int index=0; index<values.length; ++index) {
             final int field=index;
+            final long token=tokens[index];
             if (hints[index]!=null && !hints[index].isEmpty()) panel.addView(text(hints[index],12,muted),row(20));
-            EditText input=new EditText(activity); input.setSingleLine(true); input.setTextSize(16); input.setTextColor(foreground); input.setHintTextColor(muted);
+            EditText input=new EditText(activity){
+                @Override public boolean dispatchTouchEvent(android.view.MotionEvent event){
+                    return HostActivity.dispatchGuestWidget(this,token,event,super::dispatchTouchEvent);
+                }
+            }; input.setSingleLine(true); input.setTextSize(16); input.setTextColor(foreground); input.setHintTextColor(muted);
             TextInput ime=new TextInput(input);
             input.setMinHeight(dp(56)); input.setPadding(dp(16),dp(12),dp(16),dp(12));
             GradientDrawable background=shape(fieldColor,12); input.setBackground(background);
-            input.setOnFocusChangeListener((v,focused)->{ background.setStroke(dp(focused ? 2 : 1),focused ? accent : fieldColor); });
+            input.setOnFocusChangeListener((v,focused)->{ background.setStroke(dp(focused ? 2 : 1),focused ? accent : fieldColor);if(events!=null)events.event(token,focused ? 1 : 2,0,0); });
             int type=TextInput.inputType(options[index*5],options[index*5+2],options[index*5+3]!=0);
             input.setInputType(type); input.setEnabled(options[index*5+4]!=0);
             int key=options[index*5+1];
             input.setImeOptions(TextInput.options(key));
             input.setOnClickListener(v -> ime.requestShow());
             input.setText(values[index]); input.setHint(hints[index]); input.setSelectAllOnFocus(true);
+            LabelOverlay overlay=new LabelOverlay(activity){
+                @Override public boolean onTouchEvent(android.view.MotionEvent event){
+                    AlertField state=fields.get(token);if(state==null)return false;int action=event.getActionMasked();
+                    if(action==android.view.MotionEvent.ACTION_DOWN)state.touching=event.getX()<state.left || event.getX()>=getWidth()-state.right;
+                    if(!state.touching)return false;
+                    if(events!=null && (action==0 || action==1 || action==2 || action==3 || action==5 || action==6))events.touch(token,event);
+                    if(action==1 || action==3)state.touching=false;
+                    return true;
+                }
+            };
+            AlertField state=new AlertField(input,overlay,ime);fields.put(token,state);
+            overlay.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{if(events!=null && r-l>0 && b-t>0 && (r-l!=or-ol || b-t!=ob-ot))events.event(token,0,r-l,b-t);});
             input.addTextChangedListener(new TextWatcher() {
-                boolean syncing;
                 public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
                 public void onTextChanged(CharSequence s,int start,int before,int count) {}
                 public void afterTextChanged(Editable value) {
-                    if (syncing) return;
+                    if (state.syncing) return;
                     String accepted=edit.replace(field,value.toString());
                     if (accepted!=null && !accepted.contentEquals(value)) {
-                        syncing=true; input.setText(accepted); input.setSelection(accepted.length()); syncing=false;
+                        state.syncing=true; input.setText(accepted); input.setSelection(accepted.length()); state.syncing=false;
                     }
                 }
             });
-            panel.addView(input,row(8));
+            android.widget.FrameLayout container=new android.widget.FrameLayout(activity);
+            container.addView(input,new android.widget.FrameLayout.LayoutParams(-1,-2));
+            if(events!=null)container.addView(overlay,new android.widget.FrameLayout.LayoutParams(-1,-1));
+            panel.addView(container,row(8));
         }
         boolean inline=!sheet && actions.length<=2;
         LinearLayout actionList=new LinearLayout(activity); actionList.setOrientation(inline ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL); actionList.setGravity(Gravity.END);
@@ -196,23 +225,42 @@ final class ModalPresenter extends Dialog {
         super.dismiss();
     }
     void actionEnabled(int index, boolean enabled) { if (index>=0 && index<buttons.size()) buttons.get(index).setEnabled(enabled); }
+    LabelOverlay fieldOverlay(long token){AlertField field=fields.get(token);return field==null ? null : field.overlay;}
+    void fieldState(long token,String value,float left,float right,boolean enabled,int focus){
+        AlertField field=fields.get(token);if(field==null)return;
+        field.syncing=true;
+        if(!field.input.getText().toString().equals(value)){field.input.setText(value);field.input.setSelection(value.length());}
+        field.syncing=false;field.left=Math.max(0,left);field.right=Math.max(0,right);
+        field.input.setPadding(dp(16)+Math.round(field.left),dp(12),dp(16)+Math.round(field.right),dp(12));field.input.setEnabled(enabled);
+        if(focus>0)field.ime.requestShow();else if(focus<0 && field.input.hasFocus()){field.ime.cancel();field.input.clearFocus();}
+    }
 
-    interface ControllerCallback { void event(int event,int width,int height);boolean canDismiss(); }
+    interface ControllerCallback { void event(int event,int width,int height);boolean canDismiss();boolean touch(android.view.MotionEvent event); }
     static final class ControllerPanel extends Dialog {
-        private final Activity activity;private final Palette palette;private final ControllerCallback callback;private final LabelOverlay root;private final int style;private final float[] anchor;private float preferredWidth,preferredHeight;private boolean closed,closing,notified;private android.window.OnBackInvokedCallback back;
+        private final Activity activity;private final Palette palette;private final ControllerCallback callback;private final LabelOverlay root;private final int style,arrows;private final float[] anchor;private float preferredWidth,preferredHeight;private boolean closed,closing,notified;private android.window.OnBackInvokedCallback back;private final android.widget.FrameLayout frame;private int arrowDirection;private float arrowPosition;
         private int dp(float value){return Math.round(value*activity.getResources().getDisplayMetrics().density);}
         ControllerPanel(Activity activity,int style,float width,float height,float[] anchor,int arrows,ControllerCallback callback){
-            super(activity,theme(activity,"HostPanelTheme"));this.activity=activity;this.style=style;this.preferredWidth=width;this.preferredHeight=height;this.anchor=anchor;this.callback=callback;palette=new Palette(activity);
+            super(activity,theme(activity,"HostPanelTheme"));this.activity=activity;this.style=style;this.arrows=arrows;this.preferredWidth=width;this.preferredHeight=height;this.anchor=anchor;this.callback=callback;palette=new Palette(activity);
             root=new LabelOverlay(activity){@Override protected void onSizeChanged(int w,int h,int oldw,int oldh){super.onSizeChanged(w,h,oldw,oldh);if(!closed && w>0 && h>0 && (w!=oldw || h!=oldh))callback.event(0,w,h);}};root.setFocusableInTouchMode(true);
-            if(style==1 || style==2 || style==7){GradientDrawable shape=new GradientDrawable();shape.setColor(palette.surface);shape.setCornerRadius(dp(style==7 ? 16 : 28));root.setBackground(shape);root.setClipToOutline(true);}else root.setBackgroundColor(palette.surface);
-            setContentView(root);setCancelable(true);setCanceledOnTouchOutside(style==1 || style==2 || style==7);Window window=getWindow();window.setBackgroundDrawableResource(android.R.color.transparent);window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);window.setDimAmount(style==7 ? .25f : .4f);if(style==1 || style==2 || style==7)window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            root.setOnTouchListener((view,event)->callback.touch(event));
+            if(style==1 || style==2 || style==7){GradientDrawable shape=new GradientDrawable();shape.setColor(palette.surface);shape.setCornerRadius(dp(style==7 ? 16 : 28));root.setBackground(shape);root.setClipToOutline(true);}else root.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+            frame=new android.widget.FrameLayout(activity){@Override protected void dispatchDraw(android.graphics.Canvas canvas){super.dispatchDraw(canvas);if(style!=7 || arrowDirection==0)return;android.graphics.Paint paint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);paint.setColor(palette.surface);android.graphics.Path path=new android.graphics.Path();float a=dp(10),p=arrowPosition;
+                if(arrowDirection==1){path.moveTo(p,0);path.lineTo(p-a,a);path.lineTo(p+a,a);}else if(arrowDirection==2){path.moveTo(p,getHeight());path.lineTo(p-a,getHeight()-a);path.lineTo(p+a,getHeight()-a);}else if(arrowDirection==4){path.moveTo(0,p);path.lineTo(a,p-a);path.lineTo(a,p+a);}else{path.moveTo(getWidth(),p);path.lineTo(getWidth()-a,p-a);path.lineTo(getWidth()-a,p+a);}path.close();canvas.drawPath(path,paint);}};
+            frame.addView(root,new android.widget.FrameLayout.LayoutParams(-1,-1));setContentView(frame);setCancelable(true);setCanceledOnTouchOutside(style==1 || style==2 || style==7);Window window=getWindow();window.setBackgroundDrawableResource(android.R.color.transparent);window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);window.setDimAmount(style==7 ? .25f : .4f);if(style==1 || style==2 || style==7)window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             if(Build.VERSION.SDK_INT>=30){window.setDecorFitsSystemWindows(false);root.setOnApplyWindowInsetsListener((view,insets)->{android.graphics.Insets safe=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.ime());layout(safe.left,safe.top,safe.right,safe.bottom);return insets;});}else root.setFitsSystemWindows(true);
         }
         LabelOverlay overlay(){return root;}
         private void layout(int left,int top,int right,int bottom){if(closed)return;Window window=getWindow();Rect bounds=Build.VERSION.SDK_INT>=30 ? activity.getWindowManager().getCurrentWindowMetrics().getBounds() : new Rect(0,0,activity.getResources().getDisplayMetrics().widthPixels,activity.getResources().getDisplayMetrics().heightPixels);int margin=style==1 || style==2 || style==7 ? dp(16) : 0;
             int availableWidth=Math.max(1,bounds.width()-left-right-margin*2),availableHeight=Math.max(1,bounds.height()-top-bottom-margin*2);int width=availableWidth,height=availableHeight;if(style==1 || style==2 || style==7){width=Math.min(availableWidth,preferredWidth>0 ? Math.round(preferredWidth) : dp(style==7 ? 320 : 640));height=Math.min(availableHeight,preferredHeight>0 ? Math.round(preferredHeight) : style==7 ? dp(320) : Math.round(availableHeight*.9f));}
             int x=left+(bounds.width()-left-right-width)/2,y=top+(bounds.height()-top-bottom-height)/2;if(style==1)y=bounds.height()-bottom-margin-height;
-            if(style==7 && anchor!=null){x=Math.max(left+margin,Math.min(bounds.width()-right-margin-width,Math.round(anchor[0]+anchor[2]/2-width/2)));int below=Math.round(anchor[1]+anchor[3]+dp(8)),above=Math.round(anchor[1]-dp(8)-height);y=below+height<=bounds.height()-bottom-margin ? below : Math.max(top+margin,above);}
+            if(style==7 && anchor!=null){int a=dp(10);float cx=anchor[0]+anchor[2]/2,cy=anchor[1]+anchor[3]/2;
+                int[] directions={1,2,4,8};float[] spaces={bounds.height()-bottom-margin-anchor[1]-anchor[3],anchor[1]-top-margin,bounds.width()-right-margin-anchor[0]-anchor[2],anchor[0]-left-margin};int selected=-1;float best=-Float.MAX_VALUE;
+                for(int i=0;i<4;i++)if((arrows&directions[i])!=0){float score=spaces[i]-(i<2 ? height : width);if(score>best){best=score;selected=i;}}
+                arrowDirection=selected<0 ? 0 : directions[selected];
+                if(selected<2 && selected>=0){height=Math.min(availableHeight,height+a);x=Math.max(left+margin,Math.min(bounds.width()-right-margin-width,Math.round(cx-width/2)));y=selected==0 ? Math.round(anchor[1]+anchor[3]) : Math.round(anchor[1]-height);arrowPosition=Math.max(dp(20),Math.min(width-dp(20),cx-x));}
+                else if(selected>=2){width=Math.min(availableWidth,width+a);x=selected==2 ? Math.round(anchor[0]+anchor[2]) : Math.round(anchor[0]-width);y=Math.max(top+margin,Math.min(bounds.height()-bottom-margin-height,Math.round(cy-height/2)));arrowPosition=Math.max(dp(20),Math.min(height-dp(20),cy-y));}
+                x=Math.max(left+margin,Math.min(bounds.width()-right-margin-width,x));y=Math.max(top+margin,Math.min(bounds.height()-bottom-margin-height,y));
+                android.widget.FrameLayout.LayoutParams lp=(android.widget.FrameLayout.LayoutParams)root.getLayoutParams();lp.setMargins(arrowDirection==4 ? a : 0,arrowDirection==1 ? a : 0,arrowDirection==8 ? a : 0,arrowDirection==2 ? a : 0);root.setLayoutParams(lp);frame.invalidate();}
             WindowManager.LayoutParams attributes=window.getAttributes();if(attributes.width!=width || attributes.height!=height || attributes.x!=x || attributes.y!=y || attributes.gravity!=(Gravity.TOP|Gravity.LEFT)){attributes.width=width;attributes.height=height;attributes.gravity=Gravity.TOP|Gravity.LEFT;attributes.x=x;attributes.y=y;window.setAttributes(attributes);}
         }
         void resize(float width,float height,float dim){preferredWidth=width;preferredHeight=height;Window window=getWindow();if(dim>0){window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);window.setDimAmount(dim);}else window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);applyInsets();}
@@ -255,6 +303,7 @@ final class ModalPresenter extends Dialog {
             failure.setPadding(dp(24),dp(24),dp(24),dp(24)); failure.setVisibility(View.GONE); failure.setFocusable(true);
             failure.setOnClickListener(view->{ if(web!=null) web.reload(); }); content.addView(failure,new LinearLayout.LayoutParams(-1,0,1));
             try{
+            WebContent.recordSessionUse();
             web=new WebView(getContext()); web.setBackgroundColor(palette.surface);
             web.getSettings().setJavaScriptEnabled(true); web.getSettings().setDomStorageEnabled(true);
             web.getSettings().setAllowFileAccess(false); web.getSettings().setAllowContentAccess(false);

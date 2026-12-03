@@ -94,7 +94,10 @@ static Word text_replace_occurrences(Word object,const char *selector,Word needl
     }
     return count;
 }
-static Word data_from_data(Word cls,const char *selector,struct HostObject *data) { return data ? data_with_bytes(cls,selector,(void *)data_buffer(data),data->content[0]) : data_empty(cls); }
+static Word data_from_data(Word cls,const char *selector,struct HostObject *data) {
+    if (!data) return data_empty(cls);
+    struct DataView view=data_view((Word)data,selector);return data_with_bytes(cls,selector,view.bytes,view.length);
+}
 static Word data_init_data(Word object,const char *selector,struct HostObject *data) { Word result=data_from_data(read_word(object),selector,data); free((void *)object); return result; }
 static Word data_nocopy(Word cls,const char *selector,void *bytes,size_t length,unsigned char free_when_done) {
     if (length && !bytes) stop("Nil data buffer",selector);
@@ -110,10 +113,13 @@ static Word data_init_nocopy(Word object,const char *selector,void *bytes,size_t
     Word result=data_nocopy(read_word(object),selector,bytes,length,free_when_done); free((void *)object); return result;
 }
 static Word data_base64(struct HostObject *data,const char *selector,Word options) {
-    if (options&~0x33UL || data->content[0]>(SIZE_MAX-8)/4*3) stop("Unsupported base64 encoding options",selector);
+    struct DataView view=data_view((Word)data,selector);
+    if (options&~0x33UL || view.length>(SIZE_MAX-8)/4*3) stop("Unsupported base64 encoding options",selector);
     static const char alphabet[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const unsigned char *input=(void *)data_buffer(data); size_t size=data->content[0],line=(options&1) ? 64 : (options&2) ? 76 : 0;
-    size_t count=(size+2)/3*4; char *bytes=malloc(count+(line ? count/line*2+2 : 0)+1);
+    const unsigned char *input=view.bytes; size_t size=view.length,line=(options&1) ? 64 : (options&2) ? 76 : 0;
+    size_t count=(size+2)/3*4,breaks=line ? count/line*2+2 : 0;
+    if (count>SIZE_MAX-breaks-1) stop("Base64 output too large",selector);
+    char *bytes=malloc(count+breaks+1);
     if (!bytes) stop("Allocation failed",selector);
     size_t at=0,column=0;
     for (size_t i=0;i<size;i+=3) {
@@ -138,8 +144,8 @@ static double date_difference_now(Word object,const char *selector) { return dat
 static Word process_activity_tag;
 static int process_activity_command(Word token,Word options,int begin) {
     JNIEnv *env=attached_environment("Process activity");static jmethodID command;jmethodID method=__atomic_load_n(&command,__ATOMIC_ACQUIRE);
-    if(!method){jclass cls=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,cls,"processActivity","(JJZ)Z");(*env)->DeleteLocalRef(env,cls);__atomic_store_n(&command,method,__ATOMIC_RELEASE);}
-    int result=(*env)->CallBooleanMethod(env,activity,method,(jlong)token,(jlong)options,(jboolean)begin);
+    if(!method){jclass cls=host_class_local(env);method=(*env)->GetMethodID(env,cls,"processActivity","(JJZ)Z");(*env)->DeleteLocalRef(env,cls);__atomic_store_n(&command,method,__ATOMIC_RELEASE);}
+    int result=host_call_boolean(env,method,(jlong)token,(jlong)options,(jboolean)begin);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);return 0;}return result;
 }
 static Word process_begin_activity(Word object,const char *selector,Word options,Word reason) {
@@ -163,7 +169,7 @@ static Word collection_init_capacity(Word object,const char *selector,Word capac
 static Word mutable_string_capacity(Word object,const char *selector,Word capacity) { return text_init_empty(object); }
 static void set_union(struct Sequence *set,const char *selector,struct Sequence *other) { if (set!=other) collection_add_array(set,selector,other); }
 static void set_minus(struct Sequence *set,const char *selector,struct Sequence *other) {
-    if (set==other) { set->count=0; ++set->mutation; return; }
+    if (set==other) { sequence_clear(set); return; }
     for (size_t i=0;i<other->count;++i) sequence_remove(set,selector,other->items[i]);
 }
 static Word set_subset(struct Sequence *set,const char *selector,struct Sequence *other) {
@@ -178,8 +184,10 @@ static Word dictionary_init_copy_items(Word object,const char *selector,struct G
     if (copy_items) {
         struct GuestMap *map=(void *)result;
         for (size_t i=0;i<map->count;++i) {
-            Method copy=find_implementation(map->entries[i].value,"copy"); if (!copy) stop("Dictionary value cannot be copied",selector);
-            map->entries[i].value=copy(map->entries[i].value,"copy",0,0,0,0);
+            Word mutation=map->mutation,value=dictionary_reference(map->entries[i].value,"copy");
+            if (!value || map->mutation!=mutation) stop("Dictionary changed during item copy",selector);
+            map_set(map,selector,value,map->entries[i].key);
+            dictionary_reference(value,"release");
         }
     }
     return result;
@@ -193,9 +201,11 @@ static Word bundle_init_path(Word object,const char *selector,Word path) { Word 
 static Word bundle_init_url(Word object,const char *selector,Word url) { return bundle_init_path(object,selector,url ? url_path((void *)url) : 0); }
 static Word property_list_decode(Word cls,const char *selector,struct HostObject *data,Word options,Word *format,Word *error) {
     if (error) *error=0;
-    if (!data || data->content[0]>UINT32_MAX || options>2) return serialization_error(error,"Invalid property list input");
+    if (!data || options>2) return serialization_error(error,"Invalid property list input");
+    struct DataView view=data_view((Word)data,selector);
+    if (view.length>UINT32_MAX) return serialization_error(error,"Invalid property list input");
     plist_t root=NULL; plist_format_t type=PLIST_FORMAT_NONE;
-    if (plist_from_memory((void *)data_buffer(data),(uint32_t)data->content[0],&root,&type)!=PLIST_ERR_SUCCESS) return serialization_error(error,"Invalid property list");
+    if (plist_from_memory((const char *)view.bytes,(uint32_t)view.length,&root,&type)!=PLIST_ERR_SUCCESS) return serialization_error(error,"Invalid property list");
     if (type!=PLIST_FORMAT_XML && type!=PLIST_FORMAT_BINARY) { plist_free(root); return serialization_error(error,"Unsupported property list format"); }
     if (format) *format=type==PLIST_FORMAT_BINARY ? 200 : 100;
     Word result=plist_object(root,0); plist_free(root);
@@ -232,9 +242,10 @@ static Word collection_file(Word cls,const char *selector,Word path) {
     if (read_word(result)!=external_class(array ? "_OBJC_CLASS_$_NSArray" : "_OBJC_CLASS_$_NSDictionary")) return 0;
     *(Word *)result=cls; return result;
 }
-static Word collection_init_file(Word object,const char *selector,Word path) { Word result=collection_file(read_word(object),selector,path); free((void *)object); return result; }
+static void collection_dispose_initial(Word object) { if (host_dictionary_layout(object)) map_destroy((void *)object); else sequence_destroy((void *)object); }
+static Word collection_init_file(Word object,const char *selector,Word path) { Word result=collection_file(read_word(object),selector,path); collection_dispose_initial(object); return result; }
 static Word collection_url(Word cls,const char *selector,Word url) { return url && url_is_file((void *)url) ? collection_file(cls,selector,url_path((void *)url)) : 0; }
-static Word collection_init_url(Word object,const char *selector,Word url) { Word result=collection_url(read_word(object),selector,url); free((void *)object); return result; }
+static Word collection_init_url(Word object,const char *selector,Word url) { Word result=collection_url(read_word(object),selector,url); collection_dispose_initial(object); return result; }
 static Word method_for_selector(Word object,const char *selector,const char *action) { return (Word)find_implementation(object,action); }
 static Word instance_method_for_selector(Word cls,const char *selector,const char *action) {
     Word prototype=cls;
@@ -369,8 +380,9 @@ static void ordered_insert(struct Sequence *self,const char *selector,Word value
 static Word ordered_array(Word object,const char *selector,struct Sequence *array) {
     int initialize=!strncmp(selector,"init",4); Word cls=initialize ? read_word(object) : object;
     struct Sequence *result=(void *)sequence_empty(cls);
-    if (array) for (size_t i=0;i<array->count;++i) ordered_add(result,selector,array->items[i]);
-    if (initialize) free((void *)object); return (Word)result;
+    struct ArrayView view=array_view((Word)array,selector);
+    for(size_t i=0;i<view.count;++i)ordered_add(result,selector,array_view_at(&view,i,selector));
+    if (initialize) sequence_destroy((void *)object); return (Word)result;
 }
 static Word file_handle_init(struct HostObject *self,const char *selector,int descriptor,unsigned char close_on_dealloc) {
     if (descriptor<0 || fcntl(descriptor,F_GETFD)<0) { free(self); return 0; }
@@ -391,7 +403,8 @@ static int file_handle_descriptor(struct HostObject *self,const char *selector) 
 }
 static void file_handle_write(struct HostObject *self,const char *selector,struct HostObject *data) {
     if (!data) stop("Nil file data",selector);
-    int descriptor=file_handle_descriptor(self,selector); const unsigned char *bytes=(void *)data_buffer(data); size_t left=data->content[0];
+    struct DataView view=data_view((Word)data,selector);
+    int descriptor=file_handle_descriptor(self,selector); const unsigned char *bytes=view.bytes; size_t left=view.length;
     while (left) {
         ssize_t count=write(descriptor,bytes,left>SSIZE_MAX ? SSIZE_MAX : left);
         if (count<0 && errno==EINTR) continue;
@@ -443,13 +456,17 @@ static void file_handle_dealloc(struct HostObject *self) { if (self->content[1])
 static Word date_equal(Word object,const char *selector,Word other) { return other && class_inherits(read_word(other),external_class("_OBJC_CLASS_$_NSDate")) && date_seconds(object)==date_seconds(other); }
 static Word date_hash(Word object) { union { double value; uint64_t bits; } seconds={.value=date_seconds(object)}; if (!seconds.value) seconds.bits=0; return seconds.bits^(seconds.bits>>32); }
 static Word object_enumerator(Word,const char *);
-static Word dictionary_enumerator(Word object,const char *selector) { Word array=!strcmp(selector,"keyEnumerator") ? map_keys((void *)object,selector) : dictionary_values((void *)object,selector); return object_enumerator(array,"objectEnumerator"); }
+static Word object_enumerator_snapshot(struct Sequence *,unsigned);
+static Word dictionary_enumerator(Word object,const char *selector) {
+    Word array=!strcmp(selector,"keyEnumerator") ? map_keys((void *)object,selector) : dictionary_values((void *)object,selector);
+    return object_enumerator_snapshot((void *)array,1);
+}
 static void collection_perform_objects(Word object,const char *selector,const char *action,Word argument) {
     struct Sequence *array=(void *)object; struct Sequence *snapshot=(void *)sequence_copy(array,"copy");
-    struct GuestCallBoundary scoped={.previous=active_guest_call_boundary}; active_guest_call_boundary=&scoped;
+    GUEST_CALL_BOUNDARY(scoped)={.previous=active_guest_call_boundary}; active_guest_call_boundary=&scoped;
     int failed=setjmp(scoped.environment);
     if (!failed) for (size_t i=0;i<snapshot->count;++i) { Method method=find_implementation(snapshot->items[i],action); if (!method) stop("Unrecognized collection selector",action); method(snapshot->items[i],action,argument,0,0,0); }
-    active_guest_call_boundary=scoped.previous; free(snapshot->items); free(snapshot);
+    active_guest_call_boundary=scoped.previous; sequence_destroy(snapshot);
     if (failed) { char failure[sizeof(status)]; memcpy(failure,status,sizeof(failure)); stop("Collection selector failed",failure); }
 }
 static void collection_perform_plain(Word object,const char *selector,const char *action) { collection_perform_objects(object,selector,action,0); }

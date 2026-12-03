@@ -31,9 +31,9 @@ static void reach_event(void *data) {
 }
 static int android_network_flags(uint32_t *flags) {
     JNIEnv *env=attached_environment("Network reachability");
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,type,"networkFlags","()I");
-    jint value=(*env)->CallIntMethod(env,activity,method); (*env)->DeleteLocalRef(env,type);
+    jint value=host_call_int(env,method); (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); configuration_error=1001; return 0; }
     *flags=(uint32_t)value; return 1;
 }
@@ -125,7 +125,7 @@ static unsigned char reach_queue(struct Reachability *target,Word queue) {
     uint32_t flags; if (queue && reach_flags(target,&flags)) reach_emit(target,flags,1);
     return 1;
 }
-JNIEXPORT void JNICALL HOST_JNI(HostActivity_networkChanged)(JNIEnv *env,jobject activity,jint flags) {
+JNIEXPORT void JNICALL HOST_JNI(HostActivity_networkChanged)(JNIEnv *env,jobject host_instance,jint flags) {
     if (!java_vm || !started) return;
     pthread_mutex_lock(&reachability_mutex); struct Reachability *head=reachabilities; pthread_mutex_unlock(&reachability_mutex);
     for (struct Reachability *target=head;target;target=target->next) reach_emit(target,(uint32_t)flags,0);

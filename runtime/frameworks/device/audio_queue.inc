@@ -91,10 +91,10 @@ static const char *audio_queue_mime(uint32_t type) {
 }
 static AMediaCodec *audio_queue_decoder(const char *mime,uint32_t policy) {
     if (!policy) return AMediaCodec_createDecoderByType(mime);
-    JNIEnv *env=attached_environment("AudioQueue decoder selection"); jclass cls=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment("AudioQueue decoder selection"); jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"audioDecoderName","(Ljava/lang/String;I)Ljava/lang/String;");
     jstring type=(*env)->NewStringUTF(env,mime);
-    jstring name=method && type ? (*env)->CallObjectMethod(env,activity,method,type,(jint)policy) : NULL;
+    jstring name=method && type ? host_call_object(env,method,type,(jint)policy) : NULL;
     AMediaCodec *codec=NULL;
     if (!(*env)->ExceptionCheck(env) && name) {
         const char *bytes=(*env)->GetStringUTFChars(env,name,NULL);
@@ -254,7 +254,7 @@ static int32_t audio_queue_return_buffer(struct AudioQueueBridge *queue) {
     struct AudioQueueBufferBridge *buffer=queue->head;
     queue->head=buffer->queued_next; if (!queue->head) queue->tail=NULL;
     buffer->queued=0; buffer->queued_next=NULL;
-    struct GuestCallBoundary call={.previous=active_guest_call_boundary};
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};
     char previous_stage[sizeof(stage)]; memcpy(previous_stage,stage,sizeof(stage));
     active_guest_call_boundary=&call; ++queue->callback_depth;
     int32_t result=0;

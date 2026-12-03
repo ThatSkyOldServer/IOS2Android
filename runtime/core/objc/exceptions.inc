@@ -1,8 +1,4 @@
-/* ObjC exceptions use the same zero-cost C++ exception ABI on Darwin and
- * Android. The guest's LSDA/landing pads are retained by guest_unwind.py.
- * objc4's objc_typeinfo has libc++abi's __shim_type_info vtable shape:
- * two destructors, two reserved slots, then can_catch. Its matcher adjusts
- * the thrown payload to the ObjC object before entering a typed catch. */
+/* Match libc++abi __shim_type_info; can_catch returns the adjusted Objective-C object. */
 #include <stddef.h>
 #include <unwind.h>
 
@@ -115,7 +111,7 @@ static Word exception_init(struct HostObject *object,const char *selector,Word n
     if (!name) stop("Invalid NSException name",selector);
     object->content[0]=copy_string(string_bytes(name,selector));
     object->content[1]=reason ? copy_string(string_bytes(reason,selector)) : 0;
-    object->content[2]=info;
+    store_strong(&object->content[2],info);
     return (Word)object;
 }
 static Word exception_create(Word cls,const char *selector,Word name,Word reason,Word info) {
@@ -158,7 +154,21 @@ static __attribute__((noreturn)) void object_unrecognized(Word object,const char
     Word reason=copy_string(message);free(message);
     guest_exception_throw(exception_create(external_class("_OBJC_CLASS_$_NSException"),selector,copy_string("NSInvalidArgumentException"),reason,0));
 }
+static __attribute__((noreturn)) Word key_exception(Word object,const char *selector,Word key,int nil_scalar) {
+    const char *cls=class_name(read_word(object));char *message=NULL;
+    if(asprintf(&message,"%s is not key-value coding compliant for %s%s",cls ? cls : "NSObject",nil_scalar ? "nil scalar key " : "key ",string_bytes(key,selector))<0)stop("Allocation failed",selector);
+    Word reason=copy_string(message);free(message);
+    guest_exception_throw(exception_create(external_class("_OBJC_CLASS_$_NSException"),selector,copy_string(nil_scalar ? "NSInvalidArgumentException" : "NSUnknownKeyException"),reason,0));
+}
+static Word key_undefined_get(Word object,const char *selector,Word key) { return key_exception(object,selector,key,0); }
+static void key_undefined_set(Word object,const char *selector,Word value,Word key) { (void)value;key_exception(object,selector,key,0); }
+static void key_nil_scalar(Word object,const char *selector,Word key) { key_exception(object,selector,key,1); }
 static Method exceptions_method(Word object,const char *selector,const char *receiver,int class_receiver) {
+    if(!class_receiver){
+        if(!strcmp(selector,"valueForUndefinedKey:"))return (Method)key_undefined_get;
+        if(!strcmp(selector,"setValue:forUndefinedKey:"))return (Method)key_undefined_set;
+        if(!strcmp(selector,"setNilValueForKey:"))return (Method)key_nil_scalar;
+    }
     if(receiver && !strcmp(selector,"doesNotRecognizeSelector:"))return (Method)object_unrecognized;
     if (!receiver || strcmp(receiver,"_OBJC_CLASS_$_NSException")) return NULL;
     if (class_receiver) {

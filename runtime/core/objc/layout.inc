@@ -1,7 +1,4 @@
-/* Clang's non-fragile ObjC ABI emits each class against the superclass size
- * visible in that translation unit. libobjc normally slides subclass ivars
- * when the loaded superclass is larger. This is runtime realization, not a
- * patch to the original executable's instructions or on-disk metadata. */
+/* Slide subclass ivars when the loaded superclass exceeds its compiled size. */
 static unsigned moved_classes,moved_ivars;
 static pthread_mutex_t initialize_mutex=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t initialize_condition=PTHREAD_COND_INITIALIZER;
@@ -15,14 +12,14 @@ static uint32_t external_instance_size(Word cls) {
     const char *name=host_symbol(cls);
     if (!name) return 8;
     if (!strcmp(name,"_OBJC_CLASS_$_NSOperation") || !strcmp(name,"_OBJC_CLASS_$_NSBlockOperation") || !strcmp(name,"_OBJC_CLASS_$_NSInvocationOperation")) return 24;
-    /* Abstract collection bases contribute only isa to guest subclasses.
-     * Host container payloads belong to the host allocation, not this ABI. */
+    /* Guest collection bases contain only isa; host payloads use separate storage. */
     if (!strcmp(name,"_OBJC_CLASS_$_NSArray") || !strcmp(name,"_OBJC_CLASS_$_NSMutableArray") ||
         !strcmp(name,"_OBJC_CLASS_$_NSSet") || !strcmp(name,"_OBJC_CLASS_$_NSMutableSet") ||
         !strcmp(name,"_OBJC_CLASS_$_NSDictionary") || !strcmp(name,"_OBJC_CLASS_$_NSMutableDictionary")) return sizeof(Word);
     if (!strcmp(name,"_OBJC_CLASS_$_NSString") || !strcmp(name,"_OBJC_CLASS_$_NSMutableString") ||
         !strcmp(name,"_OBJC_CLASS_$_NSData") || !strcmp(name,"_OBJC_CLASS_$_NSMutableData")) return sizeof(Word);
     if (!strcmp(name,"_OBJC_CLASS_$_NSRecursiveLock")) return 24;
+    if (!strcmp(name,"_OBJC_CLASS_$_NSDateFormatter")) return sizeof(struct DateFormatter);
     if (!strcmp(name,"_OBJC_CLASS_$_NSSortDescriptor")) return sizeof(struct HostObject);
     if (!strcmp(name,"_OBJC_CLASS_$_UIAlertController")) return sizeof(struct UIKitAlert);
     if (!strcmp(name,"_OBJC_CLASS_$_UIAlertAction")) return sizeof(struct UIKitAlertAction);
@@ -30,6 +27,13 @@ static uint32_t external_instance_size(Word cls) {
     if (!strcmp(name,"_OBJC_CLASS_$_SKPayment") || !strcmp(name,"_OBJC_CLASS_$_SKMutablePayment")) return sizeof(struct StorePayment);
     if (!strcmp(name,"_OBJC_CLASS_$_SKPaymentTransaction")) return sizeof(struct StoreTransaction);
     if (!strcmp(name,"_OBJC_CLASS_$_NSLayoutConstraint")) return sizeof(struct LayoutConstraint);
+    if (!strcmp(name,"_OBJC_CLASS_$_UISceneConfiguration")) return sizeof(struct SceneConfiguration);
+    if (!strcmp(name,"_OBJC_CLASS_$_UIPresentationController")) return sizeof(struct PresentationController);
+    if (!strcmp(name,"_OBJC_CLASS_$_UIViewPropertyAnimator")) return sizeof(struct PropertyAnimator);
+    if (!strcmp(name,"_OBJC_CLASS_$_UISceneSession")) return sizeof(struct SceneSession);
+    if (!strcmp(name,"_OBJC_CLASS_$_NSUserActivity")) return sizeof(struct SceneUserActivity);
+    if (!strcmp(name,"_OBJC_CLASS_$_UIScene") || !strcmp(name,"_OBJC_CLASS_$_UIWindowScene")) return sizeof(struct WindowScene);
+    if (!strcmp(name,"_OBJC_CLASS_$_CAAnimation") || !strcmp(name,"_OBJC_CLASS_$_CAPropertyAnimation") || !strcmp(name,"_OBJC_CLASS_$_CABasicAnimation") || !strcmp(name,"_OBJC_CLASS_$_CAKeyframeAnimation") || !strcmp(name,"_OBJC_CLASS_$_CASpringAnimation") || !strcmp(name,"_OBJC_CLASS_$_CAAnimationGroup")) return sizeof(struct LayerAnimation);
     if (!strcmp(name,"_OBJC_CLASS_$_UIColor")) return sizeof(struct UIKitColor);
     if (!strcmp(name,"_OBJC_CLASS_$_CLLocation")) return sizeof(struct LocationValue);
     return 8;  
@@ -104,8 +108,7 @@ static uint32_t realize_class_layout_body(Word cls,unsigned depth) {
             memcpy((void *)pointer,&offset,4);
             __atomic_fetch_add(&moved_ivars,1,__ATOMIC_RELAXED);
         }
-        /* libobjc copies class_ro_t before changing instance bounds. Its
-         * original may live in an executable/read-only segment. */
+        /* Copy class_ro_t before modifying potentially read-only image metadata. */
         uint32_t flags;memcpy(&flags,(void *)ro,4);
         size_t ro_bytes=(flags&(1U<<6)) ? 80 : 72;
         void *copy=malloc(ro_bytes);
@@ -142,7 +145,7 @@ static uint32_t realize_class_layout(Word cls,unsigned depth) {
         if(layout->swift_initialization==2 && !layout->visiting)return realize_class_layout_body(cls,depth);
         stop("Recursive class realization",class_name(cls));
     }
-    struct GuestCallBoundary call={.previous=active_guest_call_boundary};
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};
     active_guest_call_boundary=&call;
     int failed=setjmp(call.environment);
     if(!failed)realize_class_layout_body(cls,depth);
@@ -218,7 +221,7 @@ static void initialize_guest_class(Word cls) {
     pthread_mutex_unlock(&initialize_mutex);
     if(previous==3)stop("Class initialization previously failed",class_name(cls));
     if(previous)return;
-    struct GuestCallBoundary call={.previous=active_guest_call_boundary};
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};
     active_guest_call_boundary=&call;
     int failed=setjmp(call.environment);
     if(!failed){

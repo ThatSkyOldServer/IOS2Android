@@ -58,6 +58,7 @@ class Translator:
         self.values, self.value_types, self.declarations, self.resources = {}, {}, [], []
         self.samplers, self.blocks, self.phis = {}, collections.OrderedDict(), collections.defaultdict(list)
         self.bindings, self.inputs, self.outputs, self.stats = [], [], [], collections.Counter()
+        self.texture_dimensions = {}
         self.stage = {'vertex': 'vert', 'fragment': 'frag', 'kernel': 'comp', 'compute': 'comp'}[entry['stage']]
         self.set = {'vert': 0, 'frag': 1, 'comp': 2}[self.stage]
 
@@ -103,6 +104,11 @@ class Translator:
             return self.values[text]
         if text in ('undef', 'poison', 'zeroinitializer'):
             return self.zero(type_name)
+        if type_name in self.types and text.startswith('{') and text.endswith('}'):
+            fields = [typed(field) for field in split(text[1:-1])]
+            if [t for t, _ in fields] != self.types[type_name][0]:
+                raise ValueError('AIR aggregate constant differs from its declared type')
+            return self.glsl(type_name) + '(' + ', '.join(self.value(value, t) for t, value in fields) + ')'
         count, scalar = shape(type_name)
         if count > 1:
             values = [self.value(v, t) for t, v in map(typed, split(text[1:-1]))]
@@ -141,13 +147,18 @@ class Translator:
         if pointer.kind != 'buffer':
             raise ValueError('Invalid uniform pointer')
         count, scalar = shape(type_name)
-        if scalar != 'float' or not isinstance(pointer.offset, int):
+        if scalar not in ('float', 'half') or not isinstance(pointer.offset, int):
             raise ValueError('Unsupported buffer load: ' + type_name)
-        if pointer.offset % 4:
+        size = 2 if scalar == 'half' else 4
+        if pointer.offset % size:
             raise ValueError('Misaligned float buffer load')
-        if pointer.offset + count * 4 > pointer.type:
+        if pointer.offset + count * size > pointer.type:
             raise ValueError('Buffer load exceeds original AIR allocation')
-        words = [f'uintBitsToFloat({pointer.root}.words[{(pointer.offset // 4 + i) // 4}][{(pointer.offset // 4 + i) % 4}])' for i in range(count)]
+        words = []
+        for i in range(count):
+            offset = pointer.offset + i * size
+            word = f'{pointer.root}.words[{offset // 16}][{offset // 4 % 4}]'
+            words.append(f'unpackHalf2x16({word})[{offset // 2 % 2}]' if scalar == 'half' else f'uintBitsToFloat({word})')
         return words[0] if count == 1 else self.glsl(type_name) + '(' + ', '.join(words) + ')'
 
     def pointer(self, dest, text):
@@ -183,7 +194,7 @@ class Translator:
         math = {'fabs': 'abs', 'fmin': 'min', 'fmax': 'max', 'fast_fmin': 'min', 'fast_fmax': 'max', 'fast_floor': 'floor',
                 'fast_sqrt': 'sqrt', 'fast_rsqrt': 'inversesqrt', 'fast_exp2': 'exp2', 'fast_log': 'log',
                 'fast_pow': 'pow', 'fast_clamp': 'clamp', 'mix': 'mix', 'dot': 'dot', 'any': 'any', 'all': 'all', 'sign': 'sign', 'log2': 'log2',
-                'sqrt': 'sqrt', 'clamp': 'airOrderedClamp'}
+                'sqrt': 'sqrt', 'rsqrt': 'inversesqrt', 'fast_log2': 'log2', 'clamp': 'airOrderedClamp'}
         if function in math:
             expression = math[function] + '(' + ', '.join(values) + ')'
         elif function == 'convert':
@@ -192,21 +203,30 @@ class Translator:
             expression = f'({values[0]} - {values[1]} * trunc({values[0]} / {values[1]}))'
         elif function in ('get_width_texture_2d', 'get_height_texture_2d'):
             expression = f'uint(textureSize({values[0]}, int({values[1]})).' + ('x' if function.startswith('get_width') else 'y') + ')'
-        elif function in ('sample_texture_2d', 'gather_texture_2d'):
+        elif function in ('sample_texture_2d', 'sample_texture_3d', 'gather_texture_2d'):
             texture, raw, coord, valid, offset = values[:5]
             if valid != 'true':
                 raise ValueError('Untranslated AIR texture operand/sampler')
-            sampler = decode_air_sampler(raw)
-            if raw not in self.samplers:
-                self.samplers[raw] = len(self.samplers)
-            binding = 240 + self.samplers[raw]
-            sampled = f'sampler2D({texture}, i2aSampler{binding})'
-            if sampler['pixel_coordinates']:
+            if isinstance(raw, str):
+                sampler = None
+                sampler_name = raw
+            else:
+                sampler = decode_air_sampler(raw)
+                if raw not in self.samplers:
+                    self.samplers[raw] = len(self.samplers)
+                sampler_name = f'i2aSampler{240 + self.samplers[raw]}'
+            dimension = self.texture_dimensions.get(texture, '2D')
+            if dimension != ('3D' if function.endswith('_3d') else '2D'):
+                raise ValueError('AIR sample dimensionality mismatch')
+            sampled = f'sampler{dimension}({texture}, {sampler_name})'
+            if sampler and sampler['pixel_coordinates']:
+                if dimension != '2D':
+                    raise ValueError('AIR pixel coordinates require a 2D texture')
                 coord = f'(({coord}) / vec2(textureSize({texture}, 0)))'
-            signed_offset = 'ivec2(' + offset + ')'
+            signed_offset = ('ivec3' if dimension == '3D' else 'ivec2') + '(' + offset + ')'
             if function.startswith('gather'):
                 expression = f'textureGatherOffset({sampled}, {coord}, {signed_offset}, int({values[5]}))'
-            elif values[5] == 'true' or self.stage == 'comp' or sampler['pixel_coordinates']:
+            elif values[5] == 'true' or self.stage == 'comp' or (sampler and sampler['pixel_coordinates']):
                 expression = f'textureLodOffset({sampled}, {coord}, {values[6]}, {signed_offset})'
             else:
                 if values[6] != '0.0':
@@ -284,6 +304,8 @@ class Translator:
         raise ValueError('Untranslated IR instruction: ' + op + ' ' + text)
 
     def configure(self, parameters):
+        if not parameters.strip():
+            return
         for index, param in enumerate(split(parameters)):
             t, dest = typed(param); dest = dest.split()[-1]
             argument = next(a for a in self.entry['inputs'] if a['argument'] == index)
@@ -295,12 +317,33 @@ class Translator:
                 self.values[dest] = Pointer('buffer', name, type_name=argument['size'])
             elif kind == 'texture':
                 binding = 32 + argument['index']; name = f'i2aTexture{binding}'
-                if not argument['type'].startswith('texture2d<'): raise ValueError('Non-2D Metal-only image')
-                qualifier, type_name = ('writeonly ', 'image2D') if props.get('air.write') else ('', 'texture2D')
+                texture = re.fullmatch(r'texture(2d|3d)<(float|half)(?:,\s*(?:sample|read|write|read_write))?>', argument['type'])
+                if not texture: raise ValueError('Unsupported AIR image type: ' + argument['type'])
+                dimension = texture[1].upper()
+                self.texture_dimensions[name] = dimension
+                qualifier, type_name = ('writeonly ', 'image' + dimension) if props.get('air.write') else ('', 'texture' + dimension)
                 self.resources.append(f'layout(set={self.set},binding={binding}) uniform {qualifier}{type_name} {name};')
                 self.values[dest] = name
+            elif kind == 'sampler':
+                binding = 160 + argument['index']; name = f'i2aSampler{binding}'
+                self.resources.append(f'layout(set={self.set},binding={binding}) uniform sampler {name};')
+                self.values[dest] = name
+            elif kind == 'render_target' and self.stage == 'frag':
+                attachment = props['air.render_target']
+                if type(attachment) is not int or not 0 <= attachment < 8 or t not in ('<4 x float>', '<4 x half>'):
+                    raise ValueError('Unsupported AIR framebuffer input')
+                name = f'i2aAttachment{attachment}'
+                self.resources.append(f'layout(input_attachment_index={attachment},set={self.set},binding={256+attachment}) uniform subpassInput {name};')
+                self.values[dest] = f'airHalf(subpassLoad({name}))' if shape(t)[1] == 'half' else f'subpassLoad({name})'
             elif kind == 'vertex_id':
                 self.values[dest] = '(uint(gl_VertexIndex) & 65535u)' if t == 'i16' else 'uint(gl_VertexIndex)'
+            elif kind == 'vertex_input':
+                location = argument['index']
+                if self.stage != 'vert' or type(location) is not int or location < 0:
+                    raise ValueError('Invalid AIR vertex input location')
+                name = f'airVertex{location}'
+                self.resources.append(f'layout(location={location}) in {self.glsl(t)} {name};')
+                self.values[dest] = name
             elif kind == 'position':
                 self.values[dest] = 'gl_FragCoord'
             elif kind == 'fragment_input':
@@ -321,10 +364,12 @@ class Translator:
         value = self.value(raw,t)
         if self.stage == 'frag':
             if t in self.types:
-                if len(self.types[t][0]) != 1:
-                    raise ValueError('Multiple AIR fragment targets require separate outputs')
-                value += '.m0'
-            return [f'airColor = {value};', 'return;']
+                if len(self.types[t][0]) != len(self.entry['outputs']):
+                    raise ValueError('AIR fragment result/target count differs')
+                return [f'{self.fragment_outputs[i]} = {value}.m{i};' for i in range(len(self.entry['outputs']))] + ['return;']
+            if len(self.fragment_outputs) != 1:
+                raise ValueError('AIR fragment scalar result requires one target')
+            return [f'{self.fragment_outputs[0]} = {value};', 'return;']
         if self.stage == 'vert':
             lines = []
             for i, output in enumerate(self.entry['outputs']):
@@ -342,8 +387,17 @@ class Translator:
         if not signature or signature[2] != self.entry['entry']: raise ValueError('Entry mismatch')
         self.configure(signature[3]); result_type = signature[1]
         if self.stage == 'frag':
-            color_type = self.types[result_type][0][0] if result_type in self.types else result_type
-            self.resources.append(f'layout(location=0) out {self.glsl(color_type)} airColor;')
+            fields = self.types[result_type][0] if result_type in self.types else [result_type]
+            self.fragment_outputs = []
+            if len(fields) != len(self.entry['outputs']):
+                raise ValueError('AIR fragment result/target count differs')
+            for i, (color_type, output) in enumerate(zip(fields, self.entry['outputs'])):
+                location = output['properties'].get('air.render_target')
+                if type(location) is not int or not 0 <= location < 8:
+                    raise ValueError('Unsupported AIR fragment output')
+                name = 'airColor' if len(fields) == 1 else f'airColor{i}'
+                self.fragment_outputs.append(name)
+                self.resources.append(f'layout(location={location}) out {self.glsl(color_type)} {name};')
         if self.stage == 'vert':
             for field, output in zip(self.types[result_type][0], self.entry['outputs']):
                 if 'air.vertex_output' in output['properties']:

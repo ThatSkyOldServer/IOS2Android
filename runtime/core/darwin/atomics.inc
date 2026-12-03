@@ -29,9 +29,7 @@ static void spin_lock(volatile int32_t *value) {
 }
 static void spin_unlock(volatile int32_t *value) { __atomic_store_n(value,0,__ATOMIC_RELEASE); }
 #include <linux/futex.h>
-/* Four-byte, zero-initialized lock storage; use the same owner identity as
- * mach_thread_self. Android futexes provide blocking acquire/release semantics.
- * Darwin workqueue/adaptive-spin options are scheduling hints only here. */
+/* Darwin locks use four-byte storage and mach_thread_self owner identity. */
 static uint32_t unfair_lock_owner(void) { return 0x80000000U|(uint32_t)syscall(SYS_gettid); }
 static unsigned char unfair_trylock(uint32_t *lock) {
     uint32_t unlocked=0;

@@ -19,4 +19,18 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
+    <style name="GuestDatePicker" parent="android:style/Widget.Material.Light.DatePicker">
+        <item name="android:datePickerMode">spinner</item>
+        <item name="android:calendarViewShown">false</item>
+        <item name="android:spinnersShown">true</item>
+    </style>
+    <style name="GuestTimePicker" parent="android:style/Widget.Material.Light.TimePicker">
+        <item name="android:timePickerMode">spinner</item>
+    </style>
+    <style name="GuestPickerTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:textColorPrimary">#202020</item>
+        <item name="android:textColorSecondary">#404040</item>
+        <item name="android:colorControlNormal">#404040</item>
+        <item name="android:colorAccent">#0066CC</item>
+    </style>
 </resources>

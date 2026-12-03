@@ -11,7 +11,7 @@ static pthread_mutex_t photo_reads_mutex=PTHREAD_MUTEX_INITIALIZER;
 static unsigned photo_request_sequence;
 static struct HostObject photo_manager,photo_library;
 static jmethodID photo_host_method(JNIEnv *env,const char *name,const char *signature) {
-    jclass cls=(*env)->GetObjectClass(env,activity);jmethodID method=(*env)->GetMethodID(env,cls,name,signature);(*env)->DeleteLocalRef(env,cls);return method;
+    jclass cls=host_class_local(env);jmethodID method=(*env)->GetMethodID(env,cls,name,signature);(*env)->DeleteLocalRef(env,cls);return method;
 }
 static void photo_host_failure(JNIEnv *env,const char *selector) { if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android photo operation failed",selector);} }
 static Word photo_json(JNIEnv *env,jstring value) {
@@ -27,7 +27,7 @@ static struct PhotoPickerState *photo_picker(Word object) {
     struct PhotoPickerState *picker=calloc(1,sizeof(*picker));if(!picker)stop("Allocation failed","UIImagePickerController");picker->object=object;Word image=copy_string("public.image");picker->types=new_array(external_class("_OBJC_CLASS_$_NSArray"),"Photo media types",&image,1);picker->next=photo_pickers;photo_pickers=picker;return picker;
 }
 static Word photo_source_available(Word cls,const char *selector,long source) {
-    JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"photoSourceAvailable","(I)Z");jboolean result=(*env)->CallBooleanMethod(env,activity,method,(jint)source);photo_host_failure(env,selector);return result;
+    JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"photoSourceAvailable","(I)Z");jboolean result=host_call_boolean(env,method,(jint)source);photo_host_failure(env,selector);return result;
 }
 static Word photo_available_types(Word cls,const char *selector,long source) { if(!photo_source_available(cls,selector,source))return 0;Word image=copy_string("public.image");return new_array(external_class("_OBJC_CLASS_$_NSArray"),selector,&image,1); }
 static Word photo_picker_init(Word object,const char *selector) { photo_picker(object);return controller_init_nib(object,selector,0,0); }
@@ -45,11 +45,11 @@ static void photo_picker_clear(struct PhotoPickerState *picker) {
 static void photo_present(Word presenter,const char *selector,Word object,Word completion) {
     struct PhotoPickerState *picker=photo_picker(object);if(picker->active)stop("The photo picker is already presented",selector);if(picker->editing)stop("Photo picker cropping is unavailable",selector);
     picker->active=1;picker->completion=completion ? (Word)_Block_copy((void *)completion) : 0;view_state(presenter)->presented=object;view_state(object)->presenting=presenter;
-    JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"showGuestPhotoPicker","(J)V");(*env)->CallVoidMethod(env,activity,method,(jlong)object);photo_host_failure(env,selector);
+    JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"showGuestPhotoPicker","(J)V");host_call_void(env,method,(jlong)object);photo_host_failure(env,selector);
 }
 static void photo_dismiss(Word object,const char *selector,Word completion) {
     struct PhotoPickerState *picker=photo_picker(object);photo_picker_clear(picker);if(picker->completion){_Block_release((void *)picker->completion);picker->completion=0;}
-    JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"dismissGuestPhotoPicker","(JJ)V");(*env)->CallVoidMethod(env,activity,method,(jlong)object,(jlong)completion);photo_host_failure(env,selector);
+    JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"dismissGuestPhotoPicker","(JJ)V");host_call_void(env,method,(jlong)object,(jlong)completion);photo_host_failure(env,selector);
 }
 static Word photo_error(long code) { return web_error("PHPhotosErrorDomain",(int)code,code==3072 ? "The photo request was cancelled." : code==3311 ? "Photo access was denied." : code==3164 ? "The photo provider requires network access." : code==3303 ? "This photo version or provider policy is unavailable." : "The photo could not be read.",0); }
 JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_completePhotoPicker)(JNIEnv *env,jobject instance,jlong token,jint result,jstring description,jbyteArray bytes) {
@@ -70,11 +70,11 @@ JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_completePhotoPicker)(JNIEnv *env
     if(completion)_Block_release((void *)completion);may_unwind=0;return failed ? (*env)->NewStringUTF(env,status) : NULL;
 }
 static Word photo_authorization_access(Word object,const char *selector,long access) {
-    if(access!=1 && access!=2)stop("Invalid photo access level",selector);JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"photoAuthorization","(I)I");jint status=(*env)->CallIntMethod(env,activity,method,(jint)access);photo_host_failure(env,selector);return status;
+    if(access!=1 && access!=2)stop("Invalid photo access level",selector);JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"photoAuthorization","(I)I");jint status=host_call_int(env,method,(jint)access);photo_host_failure(env,selector);return status;
 }
 static Word photo_authorization(Word object,const char *selector) { Word status=photo_authorization_access(object,selector,2);return status==4 ? 3 : status; }
 static void photo_request_access(Word object,const char *selector,long access,Word block) {
-    if(!block)return;if(access!=1 && access!=2)stop("Invalid photo access level",selector);struct PhotoAuthorization *request=calloc(1,sizeof(*request));if(!request)stop("Allocation failed",selector);request->block=(Word)_Block_copy((void *)block);request->legacy=!strcmp(selector,"requestAuthorization:");JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"authorizePhotos","(JI)V");(*env)->CallVoidMethod(env,activity,method,(jlong)(Word)request,(jint)access);if((*env)->ExceptionCheck(env)){_Block_release((void *)request->block);free(request);photo_host_failure(env,selector);}
+    if(!block)return;if(access!=1 && access!=2)stop("Invalid photo access level",selector);struct PhotoAuthorization *request=calloc(1,sizeof(*request));if(!request)stop("Allocation failed",selector);request->block=(Word)_Block_copy((void *)block);request->legacy=!strcmp(selector,"requestAuthorization:");JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"authorizePhotos","(JI)V");host_call_void(env,method,(jlong)(Word)request,(jint)access);if((*env)->ExceptionCheck(env)){_Block_release((void *)request->block);free(request);photo_host_failure(env,selector);}
 }
 static void photo_request_authorization(Word object,const char *selector,Word block) { photo_request_access(object,selector,2,block); }
 JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_completePhotoAuthorization)(JNIEnv *env,jobject instance,jlong token,jint result) {
@@ -95,7 +95,7 @@ static Word photo_fetch(Word cls,const char *selector,Word identifiers,Word opti
     Word limit=options ? ((struct HostObject *)options)->content[0] : 0;if((input && input->count>INT_MAX) || limit>INT_MAX)stop("Photo fetch exceeds Android array limits",selector);
     JNIEnv *env=attached_environment(selector);jobjectArray values=NULL;if(input){jclass strings=(*env)->FindClass(env,"java/lang/String");values=(*env)->NewObjectArray(env,(jsize)input->count,strings,NULL);(*env)->DeleteLocalRef(env,strings);
         for(size_t i=0;i<input->count;++i){Word value=strstr(selector,"ALAssetURLs") ? ui_url_string(input->items[i],selector) : input->items[i];jstring text=value ? http_java_string(env,value) : NULL;(*env)->SetObjectArrayElement(env,values,(jsize)i,text);if(text)(*env)->DeleteLocalRef(env,text);}}
-    static jmethodID method;if(!method)method=photo_host_method(env,"fetchPhotoAssets","([Ljava/lang/String;I)[Ljava/lang/String;");jobjectArray records=(*env)->CallObjectMethod(env,activity,method,values,(jint)limit);if(values)(*env)->DeleteLocalRef(env,values);photo_host_failure(env,selector);
+    static jmethodID method;if(!method)method=photo_host_method(env,"fetchPhotoAssets","([Ljava/lang/String;I)[Ljava/lang/String;");jobjectArray records=host_call_object(env,method,values,(jint)limit);if(values)(*env)->DeleteLocalRef(env,values);photo_host_failure(env,selector);
     if(records){jsize count=(*env)->GetArrayLength(env,records);for(jsize i=0;i<count;++i){jstring record=(*env)->GetObjectArrayElement(env,records,i);Word asset=photo_asset(photo_json(env,record));if(asset)sequence_add((void *)result,selector,asset);if(record)(*env)->DeleteLocalRef(env,record);}(*env)->DeleteLocalRef(env,records);}return result;
 }
 static Word photo_fetch_all(Word cls,const char *selector,Word options) { return photo_fetch(cls,selector,0,options); }
@@ -143,17 +143,17 @@ static Word photo_read_request(Word asset,Word options,Word block,unsigned kind,
     if(!asset || !class_inherits(read_word(asset),external_class("_OBJC_CLASS_$_PHAsset"))){_Block_release((void *)request->block);free(request);stop("Photo request requires an asset","PHImageManager");}
     int width=size.width>0 && size.width<INT_MAX ? (int)ceil(size.width) : 0,height=size.height>0 && size.height<INT_MAX ? (int)ceil(size.height) : 0;
     jint arguments[]={kind==2,settings->network,settings->version,width,height,(int)mode,(int)settings->resize};JNIEnv *env=attached_environment("Photo request");jintArray flags=(*env)->NewIntArray(env,COUNT(arguments));(*env)->SetIntArrayRegion(env,flags,0,COUNT(arguments),arguments);jstring uri=http_java_string(env,photo_value(((struct HostObject *)asset)->content[0],"uri"));Word identifier=request->identifier;
-    if(settings->synchronous){static jmethodID method;if(!method)method=photo_host_method(env,"readPhotoData","(Ljava/lang/String;[I)[Ljava/lang/Object;");jobjectArray result=(*env)->CallObjectMethod(env,activity,method,uri,flags);
-        struct GuestCallBoundary call={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);
+    if(settings->synchronous){static jmethodID method;if(!method)method=photo_host_method(env,"readPhotoData","(Ljava/lang/String;[I)[Ljava/lang/Object;");jobjectArray result=host_call_object(env,method,uri,flags);
+        GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);
         if(!failed){photo_host_failure(env,"Photo read");if(!result)stop("Android returned no photo result","PHImageManager");jbyteArray bytes=(*env)->GetObjectArrayElement(env,result,0);jstring metadata=(*env)->GetObjectArrayElement(env,result,1);jobject error=(*env)->GetObjectArrayElement(env,result,2);jclass cls=(*env)->GetObjectClass(env,error);jmethodID value=(*env)->GetMethodID(env,cls,"intValue","()I");int code=(*env)->CallIntMethod(env,error,value);photo_read_deliver(env,request,bytes,metadata,code);if(bytes)(*env)->DeleteLocalRef(env,bytes);if(metadata)(*env)->DeleteLocalRef(env,metadata);(*env)->DeleteLocalRef(env,error);(*env)->DeleteLocalRef(env,cls);}
         active_guest_call_boundary=call.previous;if(result)(*env)->DeleteLocalRef(env,result);_Block_release((void *)request->block);free(request);(*env)->DeleteLocalRef(env,uri);(*env)->DeleteLocalRef(env,flags);if(failed){char error[sizeof(status)];memcpy(error,status,sizeof(error));stop("Synchronous photo request failed",error);}return identifier;
     }
-    pthread_mutex_lock(&photo_reads_mutex);request->next=photo_reads;photo_reads=request;pthread_mutex_unlock(&photo_reads_mutex);static jmethodID method;if(!method)method=photo_host_method(env,"requestPhotoData","(JLjava/lang/String;[I)V");(*env)->CallVoidMethod(env,activity,method,(jlong)identifier,uri,flags);(*env)->DeleteLocalRef(env,uri);(*env)->DeleteLocalRef(env,flags);
+    pthread_mutex_lock(&photo_reads_mutex);request->next=photo_reads;photo_reads=request;pthread_mutex_unlock(&photo_reads_mutex);static jmethodID method;if(!method)method=photo_host_method(env,"requestPhotoData","(JLjava/lang/String;[I)V");host_call_void(env,method,(jlong)identifier,uri,flags);(*env)->DeleteLocalRef(env,uri);(*env)->DeleteLocalRef(env,flags);
     if((*env)->ExceptionCheck(env)){request=photo_take_request(identifier);if(request){_Block_release((void *)request->block);free(request);}photo_host_failure(env,"Photo request");}return identifier;
 }
 static Word photo_request_data(Word object,const char *selector,Word asset,Word options,Word block) { return photo_read_request(asset,options,block,strstr(selector,"AndOrientation") ? 1 : 0,(struct GuestSize){0},0); }
 static Word photo_request_image(Word object,const char *selector,Word asset,struct GuestSize size,long mode,Word options,Word block) { if(isnan(size.width) || isnan(size.height) || size.width<0 || size.height<0)stop("Invalid photo target size",selector);return photo_read_request(asset,options,block,2,size,mode); }
-static void photo_cancel(Word object,const char *selector,Word identifier) { JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"cancelPhotoRequest","(J)V");(*env)->CallVoidMethod(env,activity,method,(jlong)identifier);photo_host_failure(env,selector); }
+static void photo_cancel(Word object,const char *selector,Word identifier) { JNIEnv *env=attached_environment(selector);static jmethodID method;if(!method)method=photo_host_method(env,"cancelPhotoRequest","(J)V");host_call_void(env,method,(jlong)identifier);photo_host_failure(env,selector); }
 static void photo_options_dealloc(struct HostObject *object) { free((void *)object->content[0]);object->content[0]=0; }
 static Method photos_method(Word object,const char *selector,const char *receiver,int class_receiver) {
     if(!receiver)return NULL;Word cls=class_receiver ? object : read_word(object);
@@ -215,18 +215,28 @@ static void image_write_album(struct HostObject *image,Word target,const char *s
     Word representation=image_png(image);
     struct HostObject *data=(void *)representation;
     JNIEnv *env=attached_environment("UIImageWriteToSavedPhotosAlbum");
-    jclass cls=(*env)->GetObjectClass(env,activity);
+    jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"saveGuestPhoto","(J[B)V");
     jbyteArray bytes=NULL;
     if (data && data->content[0]<=INT32_MAX) {
         bytes=(*env)->NewByteArray(env,(jsize)data->content[0]);
         if (bytes) (*env)->SetByteArrayRegion(env,bytes,0,(jsize)data->content[0],(const jbyte *)data_buffer(data));
     }
-    if (!(*env)->ExceptionCheck(env)) (*env)->CallVoidMethod(env,activity,method,(jlong)write,bytes);
+    if (!(*env)->ExceptionCheck(env)) host_call_void(env,method,(jlong)write,bytes);
     if (bytes) (*env)->DeleteLocalRef(env,bytes);
     (*env)->DeleteLocalRef(env,cls);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env); photo_write_release(write);
         stop("Android photo-save dispatch failed","UIImageWriteToSavedPhotosAlbum");
     }
+}
+static void video_write_album(Word path,Word target,const char *selector,void *context) {
+    struct PhotoWrite *write=calloc(1,sizeof(*write));if(!write)stop("Allocation failed","UISaveVideoAtPathToSavedPhotosAlbum");
+    *write=(struct PhotoWrite){metal_object_retain(path),metal_object_retain(target),selector,context};
+    JNIEnv *env=attached_environment("UISaveVideoAtPathToSavedPhotosAlbum");jclass cls=host_class_local(env);
+    jmethodID method=(*env)->GetMethodID(env,cls,"saveGuestVideo","(JLjava/lang/String;)V");
+    jstring filename=path ? (*env)->NewStringUTF(env,string_bytes(path,"Video save")) : NULL;
+    if(!(*env)->ExceptionCheck(env))host_call_void(env,method,(jlong)write,filename);
+    if(filename)(*env)->DeleteLocalRef(env,filename);(*env)->DeleteLocalRef(env,cls);
+    if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);photo_write_release(write);stop("Android video-save dispatch failed","UISaveVideoAtPathToSavedPhotosAlbum");}
 }

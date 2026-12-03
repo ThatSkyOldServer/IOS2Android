@@ -11,6 +11,7 @@ from .. import SHADER_PACK_VERSION
 from ..files import write_json, cache_matches, file_metadata, resolve_file
 from .components import sampled_component_masks
 from .samplers import sampler_description
+from .spirv import require_same_interface
 
 
 def read_embedded_source(raw, address):
@@ -30,16 +31,14 @@ def read_embedded_source(raw, address):
 def compile_glsl(code, stage, folder, tools):
     tools = Path(tools)
     executables = [tools / name for name in ('glslangValidator.exe', 'spirv-val.exe', 'spirv-cross.exe', 'spirv-opt.exe')]
-    # Keep the interface, resource ABI and precision policy. These passes remove
-    # call/local-variable scaffolding and repeated values from recovered GLSL;
-    # do not use relaxed-float, FP16 conversion or algebraic fast-math passes.
+    # Preserve the resource ABI and precision; avoid fast-math and FP16 conversion.
     optimizations = ['--preserve-interface', '--preserve-bindings', '--preserve-spec-constants',
                      '--merge-return', '--inline-entry-points-exhaustive', '--eliminate-dead-functions',
                      '--eliminate-local-single-block', '--eliminate-local-single-store', '--ssa-rewrite',
                      '--ccp', '--eliminate-dead-branches', '--eliminate-dead-code-aggressive',
                      '--redundancy-elimination', '--eliminate-dead-code-aggressive', '--compact-ids']
     inputs = dict(source=code,stage=stage,target='vulkan1.0',optimizations=optimizations,
-                  tools=file_metadata([Path(__file__),*executables]))
+                  tools=file_metadata([Path(__file__),Path(__file__).with_name('spirv.py'),*executables]))
     folder.mkdir(parents=True, exist_ok=True)
     source, binary, reflection = folder / ('source.' + stage), folder / 'module.spv', folder / 'reflection.json'
     stamp=folder/'compile.cache.json'
@@ -54,38 +53,21 @@ def compile_glsl(code, stage, folder, tools):
             result = subprocess.run([str(x) for x in command], capture_output=True, text=True,
                                     encoding='utf-8', errors='replace')
             if result.returncode:
-                raise RuntimeError(result.stdout + result.stderr)
+                raise RuntimeError(f"{Path(command[0]).name} failed ({result.returncode}) for {source}\n"
+                                   + result.stdout + result.stderr)
         reflection.write_text(result.stdout, encoding='utf-8')
         original = subprocess.run([str(executables[2]), str(unoptimized), '--reflect'], capture_output=True,
                                   text=True, encoding='utf-8', errors='replace')
         if original.returncode:
-            raise RuntimeError(original.stdout + original.stderr)
-        if shader_interface(json.loads(original.stdout)) != shader_interface(json.loads(result.stdout)):
-            raise ValueError('Shader optimization changed the resource or stage interface: ' + str(source))
+            raise RuntimeError(f"{executables[2].name} failed ({original.returncode}) for {unoptimized}\n"
+                               + original.stdout + original.stderr)
+        require_same_interface(json.loads(original.stdout), json.loads(result.stdout), str(source))
         write_json(stamp,inputs)
     return folder, binary, reflection
 
 
-def shader_interface(reflection):
-    """Compare ABI shapes independently of SPIR-V result/type identifiers."""
-    types = reflection.get('types', {})
-
-    def shape(value):
-        if isinstance(value, list):
-            return [shape(item) for item in value]
-        if isinstance(value, dict):
-            return {key: shape(types[item]) if key == 'type' and isinstance(item, str) and item in types else shape(item)
-                    for key, item in value.items() if key not in ('variable_id',)}
-        return value
-
-    categories = ('entryPoints', 'inputs', 'outputs', 'ubos', 'ssbos', 'images', 'separate_images',
-                  'separate_samplers', 'textures', 'subpass_inputs', 'push_constants', 'specialization_constants')
-    return {key: sorted((shape(value) for value in reflection.get(key, [])), key=lambda value: json.dumps(value, sort_keys=True))
-            for key in categories}
-
-
 def compile_embedded_shaders(raw, recipes, folder, tools):
-    libraries, candidates = [], {}
+    libraries, candidates, groups = [], {}, {}
     for recipe_index, recipe in enumerate(recipes):
         original = read_embedded_source(raw, recipe['address'])
         slot=folder/str(recipe_index)
@@ -103,12 +85,22 @@ def compile_embedded_shaders(raw, recipes, folder, tools):
             _, alternate, alternate_reflection = compile_glsl(fallback['glsl'], 'comp', slot/'fallback', tools)
             shader['fallback'] = dict(path=str(alternate),
                                       reflection=str(alternate_reflection), contract=fallback['contract'])
-        name = 'embedded/' + recipe['name'] + '.metal'
-        if name in candidates:
-            raise ValueError('Duplicate embedded shader identifier: ' + recipe['name'])
-        libraries.append(dict(name=name, sha256=recipe['sha256'], bytes=len(original), address=recipe['address'],
-                              entries=[dict(entry=recipe['entry'], stage={'vert':'vertex', 'frag':'fragment', 'comp':'kernel'}[recipe['stage']], inputs=recipe['inputs'])]))
-        candidates[name] = [(shader, base)]
+        name = 'embedded/' + recipe.get('library', recipe['name']) + '.metal'
+        library = groups.get(name)
+        if library is not None:
+            if 'library' not in recipe:
+                raise ValueError('Duplicate embedded shader identifier: ' + recipe['name'])
+            if (library['address'], library['sha256'], library['bytes']) != (recipe['address'], recipe['sha256'], len(original)):
+                raise ValueError('Embedded entries must share the same original source: ' + name)
+            if any(entry['entry'] == recipe['entry'] for entry in library['entries']):
+                raise ValueError('Duplicate embedded entry: ' + recipe['entry'])
+        else:
+            library = dict(name=name, sha256=recipe['sha256'], bytes=len(original), address=recipe['address'], entries=[])
+            groups[name] = library
+            libraries.append(library)
+            candidates[name] = []
+        library['entries'].append(dict(entry=recipe['entry'], stage={'vert':'vertex', 'frag':'fragment', 'comp':'kernel'}[recipe['stage']], inputs=recipe['inputs']))
+        candidates[name].append((shader, base))
     return libraries, candidates
 
 
@@ -116,18 +108,7 @@ def compile_shader_replacement(original, base, code, folder, tools):
     output, binary, reflection = compile_glsl(code, original['stage'], folder, tools)
     before = json.loads(resolve_file(base, original['reflection']).read_text(encoding='utf-8'))
     after = json.loads(reflection.read_text(encoding='utf-8'))
-    for key in ('entryPoints', 'inputs', 'outputs', 'separate_images', 'separate_samplers', 'ubos', 'ssbos', 'images'):
-        def shape(value):
-            def normalize(item):
-                if isinstance(item, list):
-                    return [normalize(v) for v in item]
-                if isinstance(item, dict):
-                    return {k: normalize(value.get('types', {}).get(v, v) if k == 'type' and isinstance(v, str) else v)
-                            for k, v in item.items() if k != 'id'}
-                return item
-            return normalize(value.get(key, []))
-        if shape(before) != shape(after):
-            raise ValueError('Replacement changed the shader interface: ' + original['name'] + ' ' + key)
+    require_same_interface(before, after, original['name'])
     derived = copy.deepcopy(original)
     derived.update(source='source.' + original['stage'], spirv=binary.name, reflection=reflection.name)
     return derived, output
@@ -159,8 +140,7 @@ def apply_shader_repairs(shaders, recipes, root, folder, tools):
 
 
 def rewrite_intrinsic_calls(code, recipe, helpers):
-    # The adapter supplies semantics. This pass only rewrites complete GLSL calls;
-    # comments, argument evaluation and nested expressions retain their positions.
+    # Rewrite complete calls without changing argument evaluation or nested expressions.
     functions = recipe['functions']
     powers = recipe.get('constant_powers', {})
     identifiers = [*functions, *functions.values(), *powers.values()]
@@ -285,9 +265,11 @@ def instrument_math(code, stage, name, first_site, descriptor_set=None, probes=(
                           line=code.count('\n', 0, main_end) + 1, expression=expression))
         end_records.append(f'_i2a_observe({expression}, {index}u);')
     if end_records:
-        edits.append((main_end - 1, main_end - 1, '\n' + '\n'.join(end_records) + '\n'))
-    # Storage-image writes are outputs as well; wrap their value without
-    # evaluating coordinates or data twice, and leave all ordinary builds alone.
+        # Insert before the final return; preserve early exits.
+        trailing_return = re.search(r'\breturn\s*;\s*$', masked[main.end():main_end - 1])
+        observation_at = main.end() + trailing_return.start() if trailing_return else main_end - 1
+        edits.append((observation_at, observation_at, '\n' + '\n'.join(end_records) + '\n'))
+    # Wrap storage-image values without evaluating coordinates or data twice.
     for call in re.finditer(r'\bimageStore\s*\(', masked[main.end():main_end]):
         start = main.end() + call.end()
         depth, end, commas = 1, start, []
@@ -370,11 +352,21 @@ def compile_diagnostic_shaders(shaders, folder, tools, patterns=None, probes=Non
                 continue
             slot = folder/str(library_index)/str(index)
             source = resolve_file(base, shader['source'])
+            original_reflection = json.loads(resolve_file(base, shader['reflection']).read_text(encoding='utf-8'))
+            diagnostic_set = {'vert': 0, 'frag': 1, 'comp': 2}[shader['stage']]
+            if any(resource.get('set') == diagnostic_set and resource.get('binding') == 255
+                   for category in ('ubos', 'ssbos', 'separate_images', 'separate_samplers', 'images')
+                   for resource in original_reflection.get(category, [])):
+                raise ValueError('Diagnostic binding is already occupied: ' + shader['name'])
+            original_writes = any(not resource.get('readonly', False)
+                                  for category in ('ssbos', 'images')
+                                  for resource in original_reflection.get(category, []))
             code, current = instrument_math(source.read_text(encoding='utf-8'), shader['stage'], shader['name'], len(sites),
                                             probes=probes.get(shader['name'], ()))
             output, binary, reflection = compile_glsl(code, shader['stage'], slot, tools)
             derived = dict(shader, source='source.'+shader['stage'], spirv=binary.name,
-                           reflection=reflection.name, math_diagnostics=True)
+                           reflection=reflection.name, math_diagnostics=True,
+                           diagnostic_only_writes=not original_writes)
             sites.extend(current)
             fallback = shader.get('fallback')
             if fallback:
@@ -395,7 +387,7 @@ def compile_diagnostic_shaders(shaders, folder, tools, patterns=None, probes=Non
 
 
 def metal_data_type(name):
-    # Apple's MTLDataType ABI, also used by the original renderer's switch tables.
+    # Apple's public MTLDataType ABI.
     scalar = {'float': 3, 'half': 16, 'int': 29, 'uint': 33, 'short': 37,
               'ushort': 41, 'char': 45, 'uchar': 49, 'bool': 53}
     match = re.fullmatch(r'(float|half|int|uint|short|ushort|char|uchar|bool)([2-4])?(?:x([2-4]))?', name)
@@ -433,12 +425,7 @@ def emit_struct_array(header, c_type, name, rows):
 
 
 def pending_shader_plan(source, prefix, executable, work):
-    """Register exact bundled libraries with the runtime's explicit error state.
-
-    A library without compiled entries stays translation_pending and returns
-    MTLLibraryErrorDomain on use. Container names are inventory, not recovered
-    source or a claim that a portable shader has been generated.
-    """
+    """Untranslated libraries report MTLLibraryErrorDomain when used."""
     from .metal import container
 
     libraries, inventory = [], []
@@ -457,6 +444,60 @@ def pending_shader_plan(source, prefix, executable, work):
         inventory.append(row)
     write_json(work / 'metal-library-inventory.json', dict(libraries=inventory, portable_modules=0))
     return dict(executable=executable, libraries=libraries, shaders={})
+
+
+def bundled_shader_plan(context, source):
+    from .air import Translator
+    from .metal import container, reflect
+
+    prefix = context.identity.prefix
+    libraries, shaders, functions = [], {}, []
+    executable = prefix + context.identity.executable
+    disassembler = Path(context.toolchain.get("llvm_dis") or
+                        Path(context.toolchain["ndk"]) / "bin/llvm-dis.exe")
+    for path in sorted(name for name in source.namelist() if name.startswith(prefix) and name.endswith(".metallib")):
+        raw = source.read(path)
+        digest = library_digest(raw)
+        library = dict(path=path, name=path[len(prefix):], sha256=digest, bytes=len(raw), entries=[])
+        libraries.append(library)
+        for index, function in enumerate(container(raw)):
+            directory = context.work / "shader-cache" / "air" / digest / str(index)
+            directory.mkdir(parents=True, exist_ok=True)
+            bitcode, ir = directory / "module.bc", directory / "module.ll"
+            bitcode.write_bytes(function["bitcode"])
+            result = subprocess.run([str(disassembler), str(bitcode), "-o", str(ir)], capture_output=True)
+            if result.returncode:
+                raise ValueError(f"{path} ({function['name']}): " + result.stderr.decode(errors="replace"))
+            entries = reflect(ir, function["stage"])
+            entry = next((item for item in entries if item["entry"] == function["name"]), None)
+            if entry is None:
+                raise ValueError(f"{path}: missing AIR entry {function['name']}")
+            library["entries"].append(entry)
+            functions.append((library, entry, ir, directory))
+    # Vertex and fragment functions can be paired across libraries.
+    def varyings(entry):
+        for field in entry["inputs"] + entry["outputs"]:
+            properties = field["properties"]
+            if "air.vertex_output" in properties or field["kind"] == "fragment_input":
+                semantic = properties.get("air.vertex_output", properties.get("air.fragment_input"))
+                yield field["name"], semantic if isinstance(semantic, str) else field["name"]
+
+    semantics = sorted({semantic for _, entry, _, _ in functions for _, semantic in varyings(entry)})
+    locations = {semantic: index for index, semantic in enumerate(semantics)}
+    for library, entry, ir, directory in functions:
+        try:
+            bindings = {name: locations[semantic] for name, semantic in varyings(entry)}
+            translator = Translator(ir.read_text(encoding="utf-8"), entry, bindings)
+            code = translator.translate()
+            base, binary, reflection = compile_glsl(code, translator.stage, directory, context.toolchain["shaders"])
+        except (KeyError, ValueError, IndexError, StopIteration, AttributeError, RuntimeError) as error:
+            raise ValueError(f"{library['path']} ({entry['entry']}): AIR translation failed: {error}") from error
+        shader = dict(name=entry["entry"], entry="main", stage=translator.stage, status="validated",
+                      paired_metallib={"sha256": library["sha256"]}, layout={"original_entry": entry["entry"]},
+                      spirv=binary.name, reflection=reflection.name,
+                      literal_samplers=[dict(binding=240+index, raw=raw) for raw,index in translator.samplers.items()])
+        shaders.setdefault(library["path"], []).append((shader, base))
+    return dict(executable=executable, libraries=libraries, shaders=shaders)
 
 
 def assemble_shader_plan(context, source, spec):
@@ -502,8 +543,7 @@ def assemble_shader_plan(context, source, spec):
 
 
 def shader_requirements(blob, reflection, stage):
-    # Shared bit layout with MetalShaderRequirement in the runtime. Inspect
-    # offline SPIR-V once; the device compares these flags without scanning code.
+    # Keep flag bits aligned with MetalShaderRequirement.
     capabilities = {10: 1 << 5, 11: 1 << 6, 22: 1 << 7, 35: 1 << 8,
                     49: 1 << 4, 55: 1 << 2, 56: 1 << 3}
     words = struct.unpack('<' + 'I' * (len(blob) // 4), blob)
@@ -551,6 +591,9 @@ def shader_workgroup(reflection):
 
 def build_shader_pack(source, work, plan):
     all_libraries = plan.get('libraries', [])
+    named_references = bool(plan.get('named_library_references', False))
+    if named_references and len({library['name'] for library in all_libraries}) != len(all_libraries):
+        raise ValueError('Named shader references require unique library names')
     shaders = plan.get('shaders', {})
     executable = source.read(plan['executable'])
     members, arguments, attributes, bindings, inputs, outputs, entries, libraries = ([] for _ in range(8))
@@ -565,6 +608,8 @@ def build_shader_pack(source, work, plan):
             raise ValueError('Original Metal library changed: ' + library['name'])
         first_entry = len(entries)
         candidates_for_library = shaders.get(library['name'] if is_source else library['path'], [])
+        if named_references and not candidates_for_library:
+            raise ValueError('Named shader library has no offline translation: ' + library['name'])
         for shader, shader_directory in candidates_for_library:
             if shader['status'] != 'validated' or (not is_source and shader['paired_metallib']['sha256'] != library['sha256']):
                 raise ValueError('Mismatched shader candidate: ' + library['name'])
@@ -586,6 +631,18 @@ def build_shader_pack(source, work, plan):
             if len(reflection['entryPoints']) != 1 or any(reflection['entryPoints'][0][k] != value for k,value in [('name',shader['entry']),('mode',shader['stage'])]):
                 raise ValueError('SPIR-V entry reflection mismatch')
             requirements = shader_requirements(blob, reflection, stage)
+            if shader.get('math_diagnostics') and shader.get('diagnostic_only_writes'):
+                writable = [(category, resource['set'], resource['binding'])
+                            for category in ('ssbos', 'images') for resource in reflection.get(category, [])
+                            if not resource.get('readonly', False)]
+                if writable != [('ssbos', stage-1, 255)]:
+                    raise ValueError('Diagnostic-only storage contract changed: ' + shader['name'])
+                requirements |= 1 << 17
+            framebuffer_inputs = reflection.get('subpass_inputs', [])
+            if framebuffer_inputs:
+                if stage != 2:
+                    raise ValueError('Framebuffer inputs require a fragment shader')
+                requirements |= 1 << 9
             fallback_offset, fallback_size, fallback_requirements = 0, 0, 0
             fallback = shader.get('fallback')
             if fallback:
@@ -611,8 +668,6 @@ def build_shader_pack(source, work, plan):
                     binary.extend(alternate)
                 fallback_offset, fallback_size = modules[alternate], len(alternate)
                 fallback_requirements = shader_requirements(alternate, alternate_reflection, 3)
-            # The alternate compute program may use different channels. Do not
-            # narrow a binding based solely on the main program in that case.
             component_masks = sampled_component_masks(blob) if not fallback and reflection.get('separate_images') else {}
             first_binding = len(bindings)
             active = set()
@@ -620,7 +675,8 @@ def build_shader_pack(source, work, plan):
                                                ('ssbos', 7, 'buffer', 0),
                                                ('separate_images', 2, 'texture', 32),
                                                ('separate_samplers', 0, 'sampler', 160),
-                                               ('images', 3, 'texture', 32)]:
+                                               ('images', 3, 'texture', 32),
+                                               ('subpass_inputs', 10, 'render_target', 256)]:
                 for resource in reflection.get(key, []):
                     if shader.get('math_diagnostics') and key=='ssbos' and resource['binding']==255 and resource['set']==stage-1:
                         bindings.append([str(stage-1), '255', '7', '4294967294', '0', '0', '0', '0'])
@@ -628,6 +684,8 @@ def build_shader_pack(source, work, plan):
                     index = resource['binding'] - binding_base
                     if resource['set'] != stage - 1 or index < 0 or resource.get('array'):
                         raise ValueError('Unsupported descriptor shape: ' + shader['name'])
+                    if kind == 'render_target' and (index >= 8 or resource.get('input_attachment_index') != index or resource.get('ms')):
+                        raise ValueError('Unsupported framebuffer input shape: ' + shader['name'])
                     literal = next((s for s in shader.get('literal_samplers',[]) if s['binding']==resource['binding']), None) if kind=='sampler' else None
                     if literal:
                         index = 0xffffffff
@@ -655,8 +713,7 @@ def build_shader_pack(source, work, plan):
                 if kind not in ('buffer', 'texture', 'sampler'):
                     continue
                 is_active = (kind, arg['index']) in active
-                # Inactive buffers retain their real struct information. The
-                # original renderer consults isActive before allocating them.
+                # Retain inactive buffer types for pipeline reflection.
                 if not is_active and kind != 'buffer':
                     continue
                 first_member = len(members)
@@ -665,7 +722,9 @@ def build_shader_pack(source, work, plan):
                                     str(member['offset']), str(member['size'])])
                 align = arg['properties'].get('air.arg_type_align_size', 0)
                 access = 1 if arg['properties'].get('air.read_write') else 2 if arg['properties'].get('air.write') else 0
-                dtype = 1 if kind == 'buffer' else (16 if '<half' in arg['type'] else 3) if kind == 'texture' else 0
+                element = re.match(r'texture\w+<(\w+)(?:,|>)', arg['type'])[1] if kind == 'texture' else None
+                scalar_buffer = kind == 'buffer' and re.fullmatch(r'(float|half|int|uint|short|ushort|char|uchar|bool)([2-4])?(?:x([2-4]))?', arg['type'])
+                dtype = metal_data_type(arg['type']) if scalar_buffer else 1 if kind == 'buffer' else metal_data_type(element) if kind == 'texture' else 0
                 arguments.append([c_string(arg['name'])] + [str(n) for n in (
                     {'buffer': 0, 'texture': 2, 'sampler': 3}[kind], arg['index'], dtype,
                     arg.get('size', 0), align, metal_texture_type(arg['type']) if kind == 'texture' else 0,
@@ -686,8 +745,12 @@ def build_shader_pack(source, work, plan):
         libraries.append([c_string(library['name']), '{' + ','.join(str(x) for x in bytes.fromhex(library['sha256'])) + '}',
                           str(len(original)), str(first_entry), str(len(entries) - first_entry), str(int(is_source))])
         report.append({'name': library['name'], 'sha256': library['sha256'],
+                       'path': library.get('path'), 'bytes': len(original), 'source': is_source,
                        'entries': len(entries) - first_entry, 'status': 'packed' if candidates_for_library else 'translation_pending'})
-    header = [f'#define I2A_SHADER_PACK_VERSION {SHADER_PACK_VERSION}', f'#define I2A_SHADER_PACK_BYTES {len(binary)}']
+    framebuffer_fetch = any(row[2] == '10' for row in bindings)
+    header = [f'#define I2A_SHADER_PACK_VERSION {SHADER_PACK_VERSION}', f'#define I2A_SHADER_PACK_BYTES {len(binary)}',
+              f'#define I2A_SHADER_FRAMEBUFFER_FETCH {int(framebuffer_fetch)}',
+              f'#define I2A_SHADER_NAMED_REFERENCES {int(named_references)}']
     sites=plan.get('diagnostics',[])
     header += [f'#define I2A_SHADER_DIAGNOSTIC_COUNT {len(sites)}',
                'struct ShaderDiagnosticSite { const char *shader,*operation; unsigned line; };']
@@ -706,6 +769,7 @@ def build_shader_pack(source, work, plan):
     (work / 'shaders.bin').write_bytes(binary)
     (work / 'shaders.S').unlink(missing_ok=True)
     summary = dict(version=SHADER_PACK_VERSION, libraries=len(libraries), entries=len(entries),
+                   named_library_references=named_references,
                    unique_modules=len(modules), packed_bytes=len(binary), arguments=len(arguments),
                    members=len(members), bindings=len(bindings), libraries_detail=report,
                    translation_sources=plan.get('replacements', []))

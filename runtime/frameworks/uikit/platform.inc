@@ -1,19 +1,19 @@
  
 static struct HostObject general_pasteboard;
-struct NamedPasteboard { struct HostObject object; struct NamedPasteboard *next; };
+struct NamedPasteboard { struct HostObject object; char *key;struct NamedPasteboard *next; };
 static struct NamedPasteboard *named_pasteboards;
 static pthread_mutex_t pasteboard_mutex=PTHREAD_MUTEX_INITIALIZER;
 static int idle_timer_disabled;
 static void ui_idle_timer(Word object,const char *selector,Word disabled) {
     if (idle_timer_disabled==(disabled!=0)) return;
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
-    jmethodID method=(*env)->GetMethodID(env,cls,"guestKeepScreenOn","(Z)V"); (*env)->CallVoidMethod(env,activity,method,(jboolean)(disabled!=0)); (*env)->DeleteLocalRef(env,cls);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
+    jmethodID method=(*env)->GetMethodID(env,cls,"guestKeepScreenOn","(Z)V"); host_call_void(env,method,(jboolean)(disabled!=0)); (*env)->DeleteLocalRef(env,cls);
     idle_timer_disabled=disabled!=0;
 }
 static Word ui_idle_state(void) { return idle_timer_disabled; }
 static struct GuestInsets ui_safe_insets(Word object,const char *selector) {
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
-    jmethodID method=(*env)->GetMethodID(env,cls,"guestSafeInsets","()[I"); jintArray array=(*env)->CallObjectMethod(env,activity,method);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
+    jmethodID method=(*env)->GetMethodID(env,cls,"guestSafeInsets","()[I"); jintArray array=host_call_object(env,method);
     jint inset[4]={0}; if (array && (*env)->GetArrayLength(env,array)==4) (*env)->GetIntArrayRegion(env,array,0,4,inset);
     if (array) (*env)->DeleteLocalRef(env,array); (*env)->DeleteLocalRef(env,cls);
     double scale=screen_scale(); struct ViewState *state=view_state(object); struct GuestRect screen=screen_bounds();
@@ -27,9 +27,9 @@ static Word ui_url_string(Word url,const char *selector) {
 }
 static Word ui_open_url_mode(Word object,const char *selector,Word url,int query) {
     Word absolute=ui_url_string(url,selector); if (!absolute) return 0;
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"guestOpenUrl","(Ljava/lang/String;Z)Z"); jstring text=http_java_string(env,absolute);
-    Word result=(*env)->CallBooleanMethod(env,activity,method,text,(jboolean)query);
+    Word result=host_call_boolean(env,method,text,(jboolean)query);
     if (text) (*env)->DeleteLocalRef(env,text); (*env)->DeleteLocalRef(env,cls);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return 0; } return result;
 }
@@ -42,53 +42,130 @@ static void ui_open_url_options(Word object,const char *selector,Word url,Word o
     if (block) { struct UrlCompletion *c=calloc(1,sizeof(*c)); if (!c) stop("Allocation failed",selector); c->block=(Word)_Block_copy((void *)block); c->success=success; schedule_main_function(ui_url_completion,c); }
 }
 static Word ui_pasteboard(Word cls) { general_pasteboard.isa=cls; return (Word)&general_pasteboard; }
+static int ui_pasteboard_storage(Word name,int operation,Word text) {
+    JNIEnv *env=attached_environment("Named pasteboard");jclass cls=host_class_local(env);
+    jmethodID method=(*env)->GetMethodID(env,cls,"guestNamedPasteboard","(Ljava/lang/String;ILjava/lang/String;)Z");
+    jstring key=http_java_string(env,name),value=text ? http_java_string(env,text) : NULL;
+    int result=host_call_boolean(env,method,key,operation,value);
+    (*env)->DeleteLocalRef(env,key);if(value)(*env)->DeleteLocalRef(env,value);(*env)->DeleteLocalRef(env,cls);
+    if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Named pasteboard storage failed","UIPasteboard");}
+    if(operation && !result)stop("Named pasteboard storage failed","UIPasteboard");
+    return result;
+}
+static Word ui_pasteboard_stored_text(Word name) {
+    JNIEnv *env=attached_environment("Named pasteboard");jclass cls=host_class_local(env);
+    jmethodID method=(*env)->GetMethodID(env,cls,"guestNamedPasteboardText","(Ljava/lang/String;)Ljava/lang/String;");
+    jstring key=http_java_string(env,name),value=host_call_object(env,method,key);
+    (*env)->DeleteLocalRef(env,key);(*env)->DeleteLocalRef(env,cls);
+    if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Named pasteboard read failed","UIPasteboard");}
+    Word text=value ? string_from_java(env,value,"Named pasteboard") : 0;
+    if(value)(*env)->DeleteLocalRef(env,value);return text;
+}
 static Word ui_pasteboard_named(Word cls,const char *selector,Word name,unsigned char create) {
     if (!name) stop("Nil pasteboard name",selector);
     if (!strcmp(string_bytes(name,selector),"com.apple.UIKit.pboard.general")) return ui_pasteboard(cls);
+    if(!ui_pasteboard_storage(name,0,0)){if(!create)return 0;ui_pasteboard_storage(name,1,0);}
+    Word copied=text_copy(name,"copy");char *key=strdup(string_bytes(copied,selector));struct NamedPasteboard *fresh=calloc(1,sizeof(*fresh));
+    if(!key || !fresh){free(key);free(fresh);dictionary_reference(copied,"release");stop("Allocation failed",selector);}
+    fresh->object.isa=cls;fresh->object.content[0]=copied;fresh->key=key;
     pthread_mutex_lock(&pasteboard_mutex);
     for (struct NamedPasteboard *board=named_pasteboards;board;board=board->next) {
-        if (same_objects(board->object.content[0],name)) { pthread_mutex_unlock(&pasteboard_mutex); return (Word)&board->object; }
+        if (!strcmp(board->key,key)) { pthread_mutex_unlock(&pasteboard_mutex);dictionary_reference(copied,"release");free(key);free(fresh);return (Word)&board->object; }
     }
-    if (!create) { pthread_mutex_unlock(&pasteboard_mutex); return 0; }
-    struct NamedPasteboard *board=calloc(1,sizeof(*board));
-    if (!board) { pthread_mutex_unlock(&pasteboard_mutex); stop("Allocation failed",selector); }
-    board->object.isa=cls; board->object.content[0]=text_copy(name,"copy");
-    board->next=named_pasteboards; named_pasteboards=board;
-    pthread_mutex_unlock(&pasteboard_mutex); return (Word)&board->object;
+    fresh->next=named_pasteboards;named_pasteboards=fresh;
+    pthread_mutex_unlock(&pasteboard_mutex);return (Word)&fresh->object;
 }
 static Word ui_pasteboard_name(struct HostObject *board) {
     return board==&general_pasteboard ? copy_string("com.apple.UIKit.pboard.general") : board->content[0];
 }
 static void ui_pasteboard_remove(Word cls,const char *selector,Word name) {
     if (!name) stop("Nil pasteboard name",selector);
+    if(!strcmp(string_bytes(name,selector),"com.apple.UIKit.pboard.general"))stop("Cannot remove the general pasteboard",selector);
+    ui_pasteboard_storage(name,3,0);char *key=strdup(string_bytes(name,selector));if(!key)stop("Allocation failed",selector);
     pthread_mutex_lock(&pasteboard_mutex);
-    struct NamedPasteboard **slot=&named_pasteboards;
-    while (*slot && !same_objects((*slot)->object.content[0],name)) slot=&(*slot)->next;
-    if (*slot) { struct NamedPasteboard *board=*slot; *slot=board->next; board->object.content[1]=0; ++board->object.content[3]; board->next=NULL; }
-    pthread_mutex_unlock(&pasteboard_mutex);
+    for(struct NamedPasteboard *board=named_pasteboards;board;board=board->next)if(!strcmp(board->key,key)){++board->object.content[3];break;}
+    pthread_mutex_unlock(&pasteboard_mutex);free(key);
 }
 static Word ui_pasteboard_text(Word object,const char *selector) {
     if (object!=(Word)&general_pasteboard) {
-        pthread_mutex_lock(&pasteboard_mutex); Word text=((struct HostObject *)object)->content[1];
-        pthread_mutex_unlock(&pasteboard_mutex); return text;
+        return ui_pasteboard_stored_text(((struct HostObject *)object)->content[0]);
     }
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
-    jmethodID method=(*env)->GetMethodID(env,cls,"guestClipboardText","()Ljava/lang/String;"); jstring text=(*env)->CallObjectMethod(env,activity,method);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
+    jmethodID method=(*env)->GetMethodID(env,cls,"guestClipboardText","()Ljava/lang/String;"); jstring text=host_call_object(env,method);
     Word result=text ? string_from_java(env,text,selector) : 0;
     if (text) (*env)->DeleteLocalRef(env,text); (*env)->DeleteLocalRef(env,cls); return result;
 }
 static void ui_pasteboard_set_text(Word object,const char *selector,Word string) {
     if (object!=(Word)&general_pasteboard) {
-        Word text=string ? text_copy(string,"copy") : 0;
-        pthread_mutex_lock(&pasteboard_mutex); struct HostObject *board=(void *)object;
-        board->content[1]=text; ++board->content[3]; pthread_mutex_unlock(&pasteboard_mutex); return;
+        struct HostObject *board=(void *)object;ui_pasteboard_storage(board->content[0],2,string);
+        pthread_mutex_lock(&pasteboard_mutex);++board->content[3];pthread_mutex_unlock(&pasteboard_mutex);return;
     }
-    JNIEnv *env=attached_environment(selector); jclass cls=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"guestClipboardText","(Ljava/lang/String;)V"); jstring text=string ? http_java_string(env,string) : NULL;
-    (*env)->CallVoidMethod(env,activity,method,text); if (text) (*env)->DeleteLocalRef(env,text); (*env)->DeleteLocalRef(env,cls);
+    host_call_void(env,method,text); if (text) (*env)->DeleteLocalRef(env,text); (*env)->DeleteLocalRef(env,cls);
 }
 static Word ui_pasteboard_has_text(Word object,const char *selector) { return ui_pasteboard_text(object,selector)!=0; }
+static void ui_pasteboard_set_data(struct HostObject *board,const char *selector,Word data,Word type) {
+    if(board==&general_pasteboard)stop("General pasteboard binary types unavailable",selector);
+    if(!data || !type)stop("Nil pasteboard data or type",selector);
+    struct DataView bytes=data_view(data,selector);if(bytes.length>INT_MAX)stop("Pasteboard data too large",selector);
+    JNIEnv *env=attached_environment(selector);jclass cls=host_class_local(env);
+    jmethodID method=(*env)->GetMethodID(env,cls,"guestNamedPasteboardData","(Ljava/lang/String;Ljava/lang/String;[B)Z");
+    jstring name=http_java_string(env,board->content[0]),kind=http_java_string(env,type);jbyteArray value=(*env)->NewByteArray(env,(jsize)bytes.length);
+    if(value && bytes.length)(*env)->SetByteArrayRegion(env,value,0,(jsize)bytes.length,(const jbyte *)bytes.bytes);
+    int result=value && host_call_boolean(env,method,name,kind,value);
+    (*env)->DeleteLocalRef(env,name);(*env)->DeleteLocalRef(env,kind);if(value)(*env)->DeleteLocalRef(env,value);(*env)->DeleteLocalRef(env,cls);
+    if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);result=0;}
+    if(!result)stop("Named pasteboard data write failed",selector);
+    pthread_mutex_lock(&pasteboard_mutex);board->content[1]=0;++board->content[3];pthread_mutex_unlock(&pasteboard_mutex);
+}
+static Word ui_pasteboard_data(struct HostObject *board,const char *selector,Word type) {
+    if(board==&general_pasteboard)stop("General pasteboard binary types unavailable",selector);
+    if(!type)stop("Nil pasteboard type",selector);
+    JNIEnv *env=attached_environment(selector);jclass cls=host_class_local(env);
+    jmethodID method=(*env)->GetMethodID(env,cls,"guestNamedPasteboardData","(Ljava/lang/String;Ljava/lang/String;)[B");
+    jstring name=http_java_string(env,board->content[0]),kind=http_java_string(env,type);jbyteArray value=host_call_object(env,method,name,kind);
+    (*env)->DeleteLocalRef(env,name);(*env)->DeleteLocalRef(env,kind);(*env)->DeleteLocalRef(env,cls);
+    if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Named pasteboard data read failed",selector);}
+    if(!value)return 0;
+    jsize length=(*env)->GetArrayLength(env,value);jbyte *bytes=(*env)->GetByteArrayElements(env,value,NULL);
+    if(!bytes)stop("Named pasteboard data access failed",selector);
+    Word result=data_with_bytes(external_class("_OBJC_CLASS_$_NSData"),selector,bytes,(size_t)length);
+    (*env)->ReleaseByteArrayElements(env,value,bytes,JNI_ABORT);(*env)->DeleteLocalRef(env,value);return metal_object_autorelease(result);
+}
+/* Since iOS 10 persistence is automatic; named contents are stored above. */
+static Word ui_pasteboard_persistent(void) { return 1; }
+static void ui_pasteboard_set_persistent(Word object,const char *selector,unsigned char value) {}
 struct WebState;
+/* All hosted WebViews use Android's persistent, application-private profile. */
+static struct HostObject web_default_store;
+static Word web_data_store(Word cls) { web_default_store.isa=cls;return (Word)&web_default_store; }
+static Word web_store_persistent(void) { return 1; }
+static const char *const web_data_type_names[]={"WKWebsiteDataTypeMemoryCache","WKWebsiteDataTypeDiskCache","WKWebsiteDataTypeCookies","WKWebsiteDataTypeLocalStorage","WKWebsiteDataTypeSessionStorage","WKWebsiteDataTypeIndexedDBDatabases","WKWebsiteDataTypeWebSQLDatabases"};
+static Word web_all_data_types(void) {
+    Word types=sequence_empty(external_class("_OBJC_CLASS_$_NSSet"));
+    for(unsigned i=0;i<COUNT(web_data_type_names);++i)sequence_add((void *)types,"allWebsiteDataTypes",copy_string(web_data_type_names[i]));
+    return metal_object_autorelease(types);
+}
+static void web_remove_data(Word object,const char *selector,Word types,Word date,Word completion) {
+    if(object!=(Word)&web_default_store || !types || !date)stop("Invalid website data removal",selector);
+    double since=date_seconds(date);if(!isfinite(since) || since>0)stop("Partial website data time range unavailable",selector);
+    Method all=find_implementation(types,"allObjects");if(!all)stop("Missing website data type enumeration",selector);
+    Word values=all(types,"allObjects",0,0,0,0);struct ArrayView items=array_view(values,selector);unsigned mask=0;
+    for(size_t i=0;i<items.count;++i){const char *name=string_bytes(array_view_at(&items,i,selector),selector);unsigned j=0;while(j<COUNT(web_data_type_names) && strcmp(name,web_data_type_names[j]))++j;if(j==COUNT(web_data_type_names))stop("Unsupported website data type",name);mask|=1U<<j;}
+    if(mask&(1|2|8|32|64))stop("Verified website cache/storage removal completion is unavailable",selector);
+    Word block=completion ? (Word)_Block_copy((void *)completion) : 0;
+    if(completion && !block)stop("Allocation failed","Website removal completion");
+    JNIEnv *env=attached_environment(selector);jclass cls=host_class_local(env);jmethodID method=(*env)->GetMethodID(env,cls,"removeGuestWebData","(IJ)V");
+    host_call_void(env,method,(jint)mask,(jlong)block);(*env)->DeleteLocalRef(env,cls);
+    if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);_Block_release((void *)block);stop("Website data removal dispatch failed",selector);}
+}
+JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_completeWebDataRemoval)(JNIEnv *env,jobject instance,jlong token,jboolean success) {
+    Word block=(Word)token;GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
+    int failed=setjmp(call.environment);
+    if(!failed){if(!success)stop("Android website data removal failed","WKWebsiteDataStore");if(block)((void (*)(Word))read_word(block+16))(block);}
+    active_guest_call_boundary=call.previous;_Block_release((void *)block);return failed ? (*env)->NewStringUTF(env,status) : NULL;
+}
 struct WebBinding { struct WebState *web;struct WebBinding *next; };
 struct WebConfiguration { Word preferences,controller,suffix;Word media;struct WebBinding *bindings; };
 struct ScrollState { struct WebState *web;struct GuestPoint offset;struct GuestSize size;struct GuestInsets insets;Word delegate;unsigned enabled,vertical,horizontal,directional,top,epoch,cached,animated;Method callback; };
@@ -118,9 +195,9 @@ static Word web_error(const char *domain,int code,const char *description,Word u
 }
 static void web_command(struct WebState *web,const char *action,Word payload) {
     if(web->closed)return;JNIEnv *env=attached_environment("Web command");static jmethodID method;
-    if(!method){jclass type=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,type,"webCommand","(JLjava/lang/String;Ljava/lang/String;)V");(*env)->DeleteLocalRef(env,type);}
+    if(!method){jclass type=host_class_local(env);method=(*env)->GetMethodID(env,type,"webCommand","(JLjava/lang/String;Ljava/lang/String;)V");(*env)->DeleteLocalRef(env,type);}
     Word error=0;jstring input=payload ? ui_java_json(env,payload,&error) : NULL;if(payload && !input)stop("Invalid web command payload",action);
-    jstring name=(*env)->NewStringUTF(env,action);(*env)->CallVoidMethod(env,activity,method,(jlong)web->object,name,input);(*env)->DeleteLocalRef(env,name);if(input)(*env)->DeleteLocalRef(env,input);
+    jstring name=(*env)->NewStringUTF(env,action);host_call_void(env,method,(jlong)web->object,name,input);(*env)->DeleteLocalRef(env,name);if(input)(*env)->DeleteLocalRef(env,input);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android web command failed",action);}
 }
 static void web_field(Word payload,const char *key,Word value) { if(value)map_set((void *)payload,"Web payload",value,copy_string(key)); }
@@ -160,8 +237,8 @@ static void ui_web_sync(Word object) {
     struct ViewState *view=view_state(object);struct WebState *web=view->web;if(!web || web->closed)return;float metrics[11];int options[4];Word owner=view_host_geometry(object,metrics,options);options[3]=(int)label_argb(view->background,0xffffffff);
     if(web->synced && web->synced_owner==owner && !memcmp(web->metrics,metrics,sizeof(metrics)) && !memcmp(web->options,options,sizeof(options)))return;memcpy(web->metrics,metrics,sizeof(metrics));memcpy(web->options,options,sizeof(options));web->synced=1;web->synced_owner=owner;
     struct ViewState *scroll=view_state(web->scroll);scroll->frame=(struct GuestRect){0,0,view->frame.width,view->frame.height};scroll->bounds.width=view->frame.width;scroll->bounds.height=view->frame.height;
-    JNIEnv *env=attached_environment("Web geometry");static jmethodID method;if(!method){jclass type=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,type,"syncGuestWeb","(JJ[F[I)V");(*env)->DeleteLocalRef(env,type);}
-    jfloatArray m=(*env)->NewFloatArray(env,COUNT(metrics));jintArray o=(*env)->NewIntArray(env,COUNT(options));(*env)->SetFloatArrayRegion(env,m,0,COUNT(metrics),metrics);(*env)->SetIntArrayRegion(env,o,0,COUNT(options),options);(*env)->CallVoidMethod(env,activity,method,(jlong)object,(jlong)owner,m,o);(*env)->DeleteLocalRef(env,m);(*env)->DeleteLocalRef(env,o);
+    JNIEnv *env=attached_environment("Web geometry");static jmethodID method;if(!method){jclass type=host_class_local(env);method=(*env)->GetMethodID(env,type,"syncGuestWeb","(JJ[F[I)V");(*env)->DeleteLocalRef(env,type);}
+    jfloatArray m=(*env)->NewFloatArray(env,COUNT(metrics));jintArray o=(*env)->NewIntArray(env,COUNT(options));(*env)->SetFloatArrayRegion(env,m,0,COUNT(metrics),metrics);(*env)->SetIntArrayRegion(env,o,0,COUNT(options),options);host_call_void(env,method,(jlong)object,(jlong)owner,m,o);(*env)->DeleteLocalRef(env,m);(*env)->DeleteLocalRef(env,o);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android web geometry failed","Web view");}
 }
 static Word web_host_url(Word url) {
@@ -207,7 +284,7 @@ static Word web_load_payload(struct WebState *web,Word request,const char *actio
     struct HostObject *target=(void *)host_allocate(external_class("_OBJC_CLASS_$_WKFrameInfo"));target->content[0]=request;target->content[1]=1;
     struct HostObject *navigation=(void *)host_allocate(external_class("_OBJC_CLASS_$_WKNavigationAction"));navigation->content[0]=request;navigation->content[1]=(Word)kind;navigation->content[2]=navigation->content[3]=(Word)target;
     Word result=web->navigation;struct WebReply *reply=web_reply(web);reply->payload=payload;reply->action=action;reply->navigation=result;struct WebReplyBlock block=web_reply_block(reply,(void (*)(void *,...))web_policy_reply);
-    struct GuestCallBoundary call={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);if(!failed)method(web->delegate,"webView:decidePolicyForNavigationAction:decisionHandler:",web->object,(Word)navigation,(Word)&block,0);active_guest_call_boundary=call.previous;web_reply_release(reply);
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);if(!failed)method(web->delegate,"webView:decidePolicyForNavigationAction:decisionHandler:",web->object,(Word)navigation,(Word)&block,0);active_guest_call_boundary=call.previous;web_reply_release(reply);
     if(failed){char failure[sizeof(status)];memcpy(failure,status,sizeof(failure));stop("Web navigation callback failed",failure);}return result;
 }
 static Word web_load_request(Word object,const char *selector,Word request) {
@@ -269,7 +346,7 @@ static int web_dialog(struct WebState *web,unsigned kind,Word identifier,struct 
     const char *selector=kind==11 ? "webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:" : kind==12 ? "webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:" : "webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:";
     Method method=web->ui_delegate ? find_implementation(web->ui_delegate,selector) : NULL;if(!method)return 0;struct HostObject *frame=(void *)host_allocate(external_class("_OBJC_CLASS_$_WKFrameInfo"));frame->content[0]=web->request;frame->content[1]=1;Word message=map_get(data,selector,copy_string("message")),value=map_get(data,selector,copy_string("value"));
     struct WebReply *reply=web_reply(web);reply->dialog=identifier;reply->action=kind==13 ? "prompt" : NULL;struct WebReplyBlock block=web_reply_block(reply,(void (*)(void *,...))(kind==11 ? (void *)web_dialog_alert : (void *)web_dialog_answer));
-    struct GuestCallBoundary call={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);
     if(!failed){if(kind==13)((void (*)(Word,const char *,Word,Word,Word,Word,Word))method)(web->ui_delegate,selector,web->object,message,value,(Word)frame,(Word)&block);else method(web->ui_delegate,selector,web->object,message,(Word)frame,(Word)&block);}
     active_guest_call_boundary=call.previous;web_reply_release(reply);if(failed){char failure[sizeof(status)];memcpy(failure,status,sizeof(failure));stop("Web dialog callback failed",failure);}return 1;
 }
@@ -315,9 +392,15 @@ JNIEXPORT jlong JNICALL HOST_JNI(HostActivity_webViewEvent)(JNIEnv *env,jobject 
         else if(kind>=11 && kind<=13)handled=web_dialog(web,(unsigned)kind,(Word)operation,data);
         else if(kind==15){web->loading=web->back=web->forward=0;while(web->evaluations){struct WebEvaluation *evaluation=web->evaluations;web->evaluations=evaluation->next;ui_complete_callback(evaluation->block,0,web_error("WKErrorDomain",2,"The page process exited.",web->url),1);_Block_release((void *)evaluation->block);free(evaluation);}Method method=web->delegate ? find_implementation(web->delegate,"webViewWebContentProcessDidTerminate:") : NULL;if(web->wk && method)method(web->delegate,"webViewWebContentProcessDidTerminate:",web->object,0,0,0);}
     }
-    may_unwind=0;if(failed){jclass type=(*env)->GetObjectClass(env,activity);jmethodID method=(*env)->GetMethodID(env,type,"guestFailure","(Ljava/lang/String;)V");jstring error=(*env)->NewStringUTF(env,status);(*env)->CallVoidMethod(env,activity,method,error);(*env)->DeleteLocalRef(env,error);(*env)->DeleteLocalRef(env,type);return -1;}return (jlong)handled;
+    may_unwind=0;if(failed){jclass type=host_class_local(env);jmethodID method=(*env)->GetMethodID(env,type,"guestFailure","(Ljava/lang/String;)V");jstring error=(*env)->NewStringUTF(env,status);host_call_void(env,method,error);(*env)->DeleteLocalRef(env,error);(*env)->DeleteLocalRef(env,type);return -1;}return (jlong)handled;
 }
 static Method web_method(Word object,const char *selector,const char *receiver,int class_receiver) {
+    if(receiver && !strcmp(receiver,"_OBJC_CLASS_$_WKWebsiteDataStore")){
+        if(class_receiver && !strcmp(selector,"defaultDataStore"))return (Method)web_data_store;
+        if(class_receiver && !strcmp(selector,"allWebsiteDataTypes"))return (Method)web_all_data_types;
+        if(!class_receiver && !strcmp(selector,"isPersistent"))return (Method)web_store_persistent;
+        if(!class_receiver && !strcmp(selector,"removeDataOfTypes:modifiedSince:completionHandler:"))return (Method)web_remove_data;
+    }
     if(!receiver || class_receiver)return NULL;Word cls=read_word(object);int web=class_inherits(cls,external_class("_OBJC_CLASS_$_WKWebView")) || class_inherits(cls,external_class("_OBJC_CLASS_$_UIWebView"));
     if(web){if(!strcmp(selector,"initWithFrame:configuration:"))return (Method)web_init;if(!strcmp(selector,"initWithFrame:"))return (Method)web_init_frame;if(!strcmp(selector,"init"))return (Method)web_init_plain;if(!strcmp(selector,"loadRequest:"))return (Method)web_load_request;if(!strcmp(selector,"loadHTMLString:baseURL:"))return (Method)web_load_html;if(!strcmp(selector,"loadData:MIMEType:characterEncodingName:baseURL:") || !strcmp(selector,"loadData:MIMEType:textEncodingName:baseURL:"))return (Method)web_load_data;if(!strcmp(selector,"evaluateJavaScript:completionHandler:"))return (Method)web_evaluate;if(!strcmp(selector,"stopLoading"))return (Method)web_stop;if(!strcmp(selector,"reload"))return (Method)web_reload;if(!strcmp(selector,"goBack") || !strcmp(selector,"goForward"))return (Method)web_history;if(!strcmp(selector,"dealloc"))return (Method)web_dealloc;if(!strcmp(selector,"estimatedProgress"))return (Method)web_progress;
         const char *getters[]={"URL","title","request","configuration","navigationDelegate","delegate","UIDelegate","scrollView","customUserAgent","canGoBack","canGoForward","isLoading","loading","scalesPageToFit"};for(unsigned i=0;i<COUNT(getters);++i)if(!strcmp(selector,getters[i]))return (Method)web_property;const char *setters[]={"setNavigationDelegate:","setDelegate:","setUIDelegate:","setCustomUserAgent:","setScalesPageToFit:"};for(unsigned i=0;i<COUNT(setters);++i)if(!strcmp(selector,setters[i]))return (Method)web_set_property;}
@@ -348,6 +431,10 @@ static Method ui_platform_method(Word object,const char *selector,const char *re
         if (!class_receiver && !strcmp(selector,"string")) return (Method)ui_pasteboard_text;
         if (!class_receiver && !strcmp(selector,"setString:")) return (Method)ui_pasteboard_set_text;
         if (!class_receiver && !strcmp(selector,"hasStrings")) return (Method)ui_pasteboard_has_text;
+        if (!class_receiver && !strcmp(selector,"isPersistent")) return (Method)ui_pasteboard_persistent;
+        if (!class_receiver && !strcmp(selector,"setPersistent:")) return (Method)ui_pasteboard_set_persistent;
+        if (!class_receiver && !strcmp(selector,"setData:forPasteboardType:")) return (Method)ui_pasteboard_set_data;
+        if (!class_receiver && !strcmp(selector,"dataForPasteboardType:")) return (Method)ui_pasteboard_data;
     }
     return NULL;
 }

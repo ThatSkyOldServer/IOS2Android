@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import plistlib
 import re
 import shutil
 import sys
@@ -49,6 +50,7 @@ class BuildContext:
             self.workspace
             / "build"
             / self.application_id
+            / self.identity.build
             / (self.variant + ("-core" if self.core_only else "-shader" if self.shader_diagnostics else ""))
         )
 
@@ -141,6 +143,14 @@ def create_context(
                 raise ValueError(f"Unknown adapter policy: {name}")
             policies.setdefault(name, dict(known[name]))["enabled"] = name in enabled
         for name, value in known.items():
+            builds = value.get("builds")
+            if builds is not None:
+                if not isinstance(builds, list) or not all(isinstance(item, str) for item in builds):
+                    raise ValueError(f"Policy {name} builds must be a list of bundle build strings")
+                if identity.build not in builds:
+                    if name in enabled:
+                        raise ValueError(f"Policy {name} is unavailable for build {identity.build}")
+                    policies.setdefault(name, {})["enabled"] = False
             if variant not in value.get("variants", ["dev", "release"]):
                 policies.setdefault(name, {})["enabled"] = False
     elif disabled or enabled:
@@ -179,7 +189,7 @@ def create_context(
         application_id,
         version_code,
         storage,
-        android.get("host", {}),
+        {**adapter.get("host_defaults", {}), **android.get("host", {})},
         adapter_root,
         adapter,
         policies,
@@ -187,14 +197,40 @@ def create_context(
     )
 
 
-def bundle_header(context, source):
+def bundle_header(context, source, *, raw=None):
     identity = context.identity
-    raw = source.read(identity.prefix + "Info.plist")
-    catalogue = context.host.get("storekit", {}).get("catalogue", "empty")
+    if raw is None:
+        raw = source.read(identity.prefix + "Info.plist")
+    catalogue = context.host.get("storekit", {}).get("catalogue", "error")
     if catalogue not in ("empty", "error"):
         raise ValueError("host.storekit.catalogue must be empty or error")
-    support = context.host.get("helpshift", {})
-    native_support = bool(context.host.get("libraries") and support.get("platform_id") and support.get("backend", "auto") in ("auto", "sdk"))
+    profile = context.host.get("ios_profile", {})
+    version = profile.get("version") or context.info.get("DTPlatformVersion") or context.info.get("MinimumOSVersion")
+    if not version:
+        # Some distributions strip the platform keys from Info.plist.
+        import struct
+        image = source.read(identity.prefix + identity.executable)
+        cursor = 32
+        for _ in range(struct.unpack_from("<I", image, 16)[0]):
+            cmd, size = struct.unpack_from("<II", image, cursor)
+            if cmd == 0x25 or (cmd == 0x32 and struct.unpack_from("<I", image, cursor + 8)[0] == 2):
+                minimum, sdk = struct.unpack_from("<II", image, cursor + (8 if cmd == 0x25 else 12))
+                packed = sdk or minimum
+                if packed:
+                    version = f"{packed >> 16}.{(packed >> 8) & 255}.{packed & 255}"
+                    break
+            cursor += size
+        version = version or "0.0"
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3}){0,2}", version):
+        raise ValueError("Invalid iOS compatibility version")
+    major, minor, patch = ([int(part) for part in version.split(".")] + [0, 0])[:3]
+    build_id = profile.get("build") or (context.info.get("DTSDKBuild") if version == context.info.get("DTPlatformVersion") else "") or ""
+    # Apple's build train identifies the Darwin major; later iOS numbering can diverge.
+    train = re.fullmatch(r"(\d+)[A-Z][0-9]+[a-z]?", build_id)
+    darwin = profile.get("darwin_release") or (f"{int(train[1])+2}.0.0" if train else "")
+    args = context.host.get("launch_arguments", [])
+    if not isinstance(args, list) or not all(isinstance(arg, str) and "\0" not in arg for arg in args):
+        raise ValueError("launch_arguments must be a list of strings without NULs")
     fields = dict(
         GUEST_MAIN_STORYBOARD=context.info.get("UIMainStoryboardFile") or "",
         BUNDLE_ID=identity.identifier,
@@ -202,6 +238,9 @@ def bundle_header(context, source):
         GUEST_EXECUTABLE=identity.executable,
         GUEST_IMAGE_PATH=identity.directory + "/" + identity.executable,
         GUEST_APP_NAME=identity.display_name,
+        GUEST_IOS_VERSION=version,
+        GUEST_IOS_BUILD=build_id,
+        GUEST_DARWIN_RELEASE=darwin,
         GUEST_UTI_NAMESPACE=context.storage["uti_namespace"],
     )
     header = [
@@ -211,10 +250,23 @@ def bundle_header(context, source):
     header += [
         "#define HOST_JNI(name) Java_local_ios_host_##name",
         "#define STOREKIT_EMPTY_CATALOGUE " + str(int(catalogue == "empty")),
-        "#define HELPSHIFT_NATIVE_BACKEND " + str(int(native_support)),
+        f"#define GUEST_SYSTEM_VERSION_PARTS {major},{minor},{patch}",
+        "static char *guest_launch_argv[] = {" + ",".join(json.dumps(arg, ensure_ascii=False) for arg in [identity.executable, *args]) + ",NULL};",
         "#define GUEST_APP_BUILD " + str(context.version_code),
     ]
     (context.work / "bundle.h").write_text("\n".join(header) + "\n", encoding="utf-8")
+
+
+def with_bundle_metadata(context, raw):
+    if not isinstance(raw, bytes):
+        raise ValueError("Info.plist overlay must contain plist bytes")
+    info = plistlib.loads(raw)
+    if not isinstance(info, dict):
+        raise ValueError("Info.plist must contain a dictionary")
+    for key in ("CFBundleIdentifier", "CFBundleExecutable", "CFBundleVersion", "CFBundleShortVersionString"):
+        if info.get(key) != context.info.get(key):
+            raise ValueError("Resource overlay cannot change bundle identity: " + key)
+    return replace(context, info=info)
 
 
 def interface_catalogue(context):
@@ -251,7 +303,7 @@ def build(context, core_only=False):
     from .bundle.identity import font_plan, prepare_app_identity
     from .bundle.storyboard import prepare_controller_catalogue, prepare_launch_screen
     from .image.macho import prepare_image
-    from .shaders.build import build_shader_pack, pending_shader_plan
+    from .shaders.build import build_shader_pack, bundled_shader_plan, pending_shader_plan
     from .textures import prepare_pvr_textures
 
     native.validate(context)
@@ -280,8 +332,11 @@ def build(context, core_only=False):
             if context.development:
                 interface_catalogue(context)
             event("bundle")
+            plist = adapter.bundle_metadata(context, source) if adapter and hasattr(adapter, "bundle_metadata") else None
+            if plist is not None:
+                context = with_bundle_metadata(context, plist)
             prepare_controller_catalogue(source, context.identity.prefix, context.work)
-            bundle_header(context, source)
+            bundle_header(context, source, raw=plist)
             exclusions = adapter.catalog_exclusions() if adapter else ()
             catalog = (
                 prepare_asset_catalog(source, context.identity.prefix, context.work, exclusions)
@@ -293,6 +348,16 @@ def build(context, core_only=False):
             )
             launch_screen = prepare_launch_screen(source, context.identity.prefix, context.info, resources, catalog) if not core_only else None
             overlays = adapter.resources(context, source) if adapter else {}
+            if plist is not None:
+                if "Info.plist" in overlays and overlays["Info.plist"] != plist:
+                    raise ValueError("Bundle metadata and Info.plist resource overlay differ")
+                overlays["Info.plist"] = plist
+            elif "Info.plist" in overlays:
+                # Regenerate headers after late resource metadata overrides.
+                context = with_bundle_metadata(context, overlays["Info.plist"])
+                bundle_header(context, source, raw=overlays["Info.plist"])
+                _, resources = prepare_app_identity(source, context.identity.prefix, context.info, context.work, catalog)
+                launch_screen = prepare_launch_screen(source, context.identity.prefix, context.info, resources, catalog) if not core_only else None
             if not core_only and context.textures:
                 event("textures")
                 overlays.update(prepare_pvr_textures(source, context.identity.prefix,
@@ -318,18 +383,20 @@ def build(context, core_only=False):
                     raise ValueError("Missing resource overlay directory: " + str(overlay.directory))
             revision = uuid.uuid4().hex[:12]
             event("shaders")
-            if adapter:
+            if adapter and hasattr(adapter, "shader_plan"):
                 plan = adapter.shader_plan(context, source)
             else:
                 has_metal = any(name.startswith(context.identity.prefix) and name.endswith('.metallib') for name in source.namelist())
                 allow_pending = context.host.get('allow_incomplete_shaders', False)
                 if allow_pending and not context.development:
                     raise ValueError('Incomplete shaders are permitted only in an explicitly configured dev build')
-                if has_metal and not core_only and not allow_pending:
-                    raise ValueError('Metal libraries need an explicit validated shader plan')
-                plan = (dict(executable=context.identity.prefix + context.identity.executable, libraries=[], shaders={})
-                        if core_only or not has_metal else pending_shader_plan(source, context.identity.prefix,
-                            context.identity.prefix + context.identity.executable, context.work))
+                executable = context.identity.prefix + context.identity.executable
+                if core_only or not has_metal:
+                    plan = dict(executable=executable, libraries=[], shaders={})
+                elif allow_pending:
+                    plan = pending_shader_plan(source, context.identity.prefix, executable, context.work)
+                else:
+                    plan = bundled_shader_plan(context, source)
             build_shader_pack(source, context.work, plan)
             event("native")
             native.generate_descriptors(context.work)
@@ -366,6 +433,8 @@ def build(context, core_only=False):
             resource_overlays=list(overlays),
             package_revision=revision,
         )
+        if adapter and hasattr(adapter, "build_report"):
+            summary["adapter_report"] = adapter.build_report(context, summary)
         write_json(context.work / "build.json", summary)
         write_json(context.output / "build.json", summary)
         for name in ("native-symbols.json", "libi2a.so.debug", "r8-mapping.txt"):

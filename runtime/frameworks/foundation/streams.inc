@@ -30,6 +30,11 @@ struct StreamState {
 };
 static struct StreamState *stream_states;
 static pthread_mutex_t stream_mutex=PTHREAD_MUTEX_INITIALIZER;
+static void stream_destroy(Word);
+static void stream_manage(Word object) {
+    Word cls=read_word(object);if(cls!=external_class("_OBJC_CLASS_$_NSInputStream") && cls!=external_class("_OBJC_CLASS_$_NSOutputStream"))stop("Native stream initializer layout unavailable","NSStream");
+    if(!metal_object_lifetime(object))allocation_lifetime_init(object,stream_destroy,0);
+}
 static struct StreamState *stream_state(Word object) {
     pthread_mutex_lock(&stream_mutex);
     struct StreamState *state=stream_states;
@@ -47,14 +52,19 @@ static struct StreamState *stream_state(Word object) {
 static void stream_deliver(void *context) {
     struct StreamState *state=context;
     unsigned events=__atomic_exchange_n(&state->pending,0,__ATOMIC_ACQ_REL);
-    if ((!state->delegate && !state->client) || !state->runloop) return;
-    if(state->delegate && (!state->delegate_method || state->delegate_epoch!=method_cache_epoch)){state->delegate_method=find_implementation(state->delegate,"stream:handleEvent:");state->delegate_epoch=method_cache_epoch;}
+    if(!state->runloop)return;
+    Word delegate=load_weak_retained(&state->delegate);if(delegate && !metal_object_lifetime(delegate))dictionary_reference(delegate,"retain");
+    Method method=delegate ? find_implementation(delegate,"stream:handleEvent:") : NULL;
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary,.unwind_cleanup=collection_unwind,.unwind_state=(void *)delegate};active_guest_call_boundary=&call;
+    int failed=setjmp(call.environment);
+    if(!failed)
     for (unsigned event=1;event<=16;event<<=1) {
         if (!(events&event) || state->status==6) continue;
         if ((event==2 || event==4) && state->status!=2) continue;
         if(state->client && (state->client_mask&event))((void (*)(Word,Word,Word))state->client)(state->object,event,state->client_context.info);
-        else if(state->delegate_method)state->delegate_method(state->delegate,"stream:handleEvent:",state->object,event,0,0);
+        else if(method)method(delegate,"stream:handleEvent:",state->object,event,0,0);
     }
+    active_guest_call_boundary=call.previous;dictionary_reference(delegate,"release");if(failed)propagate_guest_failure();
 }
 static void stream_event(struct StreamState *state,unsigned events) {
     if (!state->runloop || (!state->delegate && !state->client)) return;
@@ -171,7 +181,7 @@ static void stream_socket_progress(struct StreamSocket *s,int events) {
 }
 static void stream_socket_pump(void *context) {
     struct StreamSocket *s=context;pthread_mutex_lock(&s->mutex);
-    struct GuestCallBoundary call={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
     int failed=setjmp(call.environment);if(!failed)stream_socket_progress(s,0);active_guest_call_boundary=call.previous;
     pthread_mutex_unlock(&s->mutex);if(failed){pthread_mutex_lock(&s->mutex);stream_socket_error(s,EIO,0);pthread_mutex_unlock(&s->mutex);}
 }
@@ -182,7 +192,7 @@ static void stream_socket_dispose_names(struct StreamSocket *s) {
 static int stream_socket_event(int fd,int events,void *context) {
     struct StreamSocket *s=context;pthread_mutex_lock(&s->mutex);
     if(s->fd!=fd || s->dead){pthread_mutex_unlock(&s->mutex);return 0;}
-    struct GuestCallBoundary call={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
     int failed=setjmp(call.environment);if(!failed)stream_socket_progress(s,events);active_guest_call_boundary=call.previous;
     int keep=s->interests!=0;pthread_mutex_unlock(&s->mutex);
     if(failed){pthread_mutex_lock(&s->mutex);stream_socket_error(s,EIO,0);pthread_mutex_unlock(&s->mutex);return 0;}return keep;
@@ -222,7 +232,7 @@ static void stream_socket_close(struct StreamState *state) {
 static intptr_t stream_socket_transfer(struct StreamState *state,void *bytes,size_t size,int output) {
     struct StreamSocket *s=state->socket;if(!size)return 0;pthread_mutex_lock(&s->mutex);
     if(s->phase!=STREAM_READY || s->dead){pthread_mutex_unlock(&s->mutex);return state->status==7 ? -1 : 0;}
-    struct GuestCallBoundary call={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
     if(setjmp(call.environment)){active_guest_call_boundary=call.previous;pthread_mutex_unlock(&s->mutex);char failure[sizeof(status)];memcpy(failure,status,sizeof(failure));stop("Socket stream transfer failed",failure);}
     size_t amount=0;int code=0;ssize_t count;
     if(s->tls){code=output ? i2a_ssl_write(s->tls,bytes,size,&amount) : i2a_ssl_read(s->tls,bytes,size,&amount);count=(ssize_t)amount;}
@@ -235,7 +245,7 @@ static intptr_t stream_socket_transfer(struct StreamState *state,void *bytes,siz
 }
 static Word stream_init_file(Word object,const char *selector,Word filename,int append) {
     struct StreamState *state=stream_state(object);
-    state->source=filename; state->append=append;
+    stream_manage(object);Word next=filename ? text_copy(filename,"copy") : 0,old=state->source;state->source=next;dictionary_reference(old,"release");state->append=append;
     return object;
 }
 static Word input_init_file(Word object,const char *selector,Word filename) { return stream_init_file(object,selector,filename,0); }
@@ -245,15 +255,27 @@ static Word input_url(Word cls,const char *selector,struct HostObject *url) { re
 static Word output_url(Word cls,const char *selector,struct HostObject *url,unsigned char append) { return url && url->content[1] ? output_file(cls,selector,url_path(url),append) : 0; }
 static Word stream_init_data(Word object,const char *selector,Word data) {
     if (!data) return 0;
+    size_t length=data_length(data);
+    Method retain=find_implementation(data,"retain");
+    if (!retain) stop("Missing stream data retain",selector);
+    Word held=retain(data,"retain",0,0,0,0);
     struct StreamState *state=stream_state(object);
-    state->memory=data; state->length=read_word(data+8);
+    stream_manage(object);
+    Word previous=state->memory;
+    state->memory=held; state->length=length;
+    if (previous) {
+        Method release=find_implementation(previous,"release");
+        if (!release) stop("Missing stream data release",selector);
+        release(previous,"release",0,0,0,0);
+    }
     return object;
 }
 static Word input_data(Word cls,const char *selector,Word data) { return stream_init_data(host_allocate(cls),selector,data); }
 static Word stream_init_memory(Word object) {
     struct StreamState *state=stream_state(object);
+    stream_manage(object);metal_object_release(state->memory);
     state->output=1;
-    state->memory=data_with_bytes(external_class("_OBJC_CLASS_$_NSMutableData"),"Memory stream",NULL,0);
+    state->memory=owned_data_bytes(external_class("_OBJC_CLASS_$_NSMutableData"),"Memory stream",NULL,0);
     return object;
 }
 static Word output_memory(Word cls) { return stream_init_memory(host_allocate(cls)); }
@@ -279,7 +301,20 @@ static void stream_close(Word object) {
     if(state->socket){stream_socket_close(state);return;}
     if (state->fd>=0) { io_close(state->fd); state->fd=-1; }
     state->status=6;
+    Word delivery=state->delivery;state->delivery=state->runloop=0;loop_function_close(delivery);
 }
+static void stream_destroy(Word object) {
+    pthread_mutex_lock(&stream_mutex);struct StreamState **slot=&stream_states;while(*slot && (*slot)->object!=object)slot=&(*slot)->next;
+    struct StreamState *state=*slot;if(state)*slot=state->next;pthread_mutex_unlock(&stream_mutex);
+    if(state){
+        if(state->socket)stop("Socket stream teardown requires transport ownership","NSStream dealloc");
+        if(state->delivery)stop("Scheduled stream lost its owner","NSStream dealloc");
+        if(state->fd>=0)io_close(state->fd);
+        dictionary_reference(state->source,"release");dictionary_reference(state->memory,"release");dictionary_reference(state->error,"release");destroy_weak(&state->delegate);
+        if(state->client_context.release)((void (*)(Word))state->client_context.release)(state->client_context.info);free(state);
+    }free((void *)object);
+}
+static void stream_delivery_release(void *pointer) { metal_object_release(((struct StreamState *)pointer)->object); }
 static intptr_t stream_read(Word object,const char *selector,void *buffer,size_t capacity) {
     struct StreamState *state=stream_state(object);
     if (state->output || (state->status!=2 && state->status!=5)) { stream_failure(state,EBADF); return -1; }
@@ -288,11 +323,11 @@ static intptr_t stream_read(Word object,const char *selector,void *buffer,size_t
     if(state->socket)return stream_socket_transfer(state,buffer,capacity,0);
     ssize_t count;
     if (state->memory) {
-        size_t size=read_word(state->memory+8);
-        if (state->position>size) { stream_failure(state,EIO); return -1; }
-        size_t amount=size-state->position;
+        struct DataView data=data_view(state->memory,selector);
+        if (state->position>data.length) { stream_failure(state,EIO); return -1; }
+        size_t amount=data.length-state->position;
         if (amount>capacity) amount=capacity;
-        if (amount) memcpy(buffer,(void *)(data_buffer((void *)state->memory)+state->position),amount);
+        if (amount) memcpy(buffer,data.bytes+state->position,amount);
         count=(ssize_t)amount;
     } else { do { count=io_read(state->fd,buffer,capacity); } while (count<0 && errno==EINTR); }
     if (count<0) { stream_failure(state,errno); return -1; }
@@ -322,7 +357,7 @@ static Word stream_has_bytes(Word object) {
     return !state->output && state->status==2 && state->position<state->length;
 }
 static Word stream_has_space(Word object) { struct StreamState *state=stream_state(object);if(state->socket){struct StreamSocket *s=state->socket;pthread_mutex_lock(&s->mutex);int ready=state->output && state->status==2 && s->phase==STREAM_READY && s->write_ready;pthread_mutex_unlock(&s->mutex);return ready;}return state->output && state->status==2; }
-static void stream_set_delegate(Word object,const char *selector,Word delegate) { struct StreamState *state=stream_state(object);state->delegate=delegate;state->delegate_method=delegate ? find_implementation(delegate,"stream:handleEvent:") : NULL;state->delegate_epoch=method_cache_epoch; }
+static void stream_set_delegate(Word object,const char *selector,Word delegate) { struct StreamState *state=stream_state(object);store_weak(&state->delegate,delegate);state->delegate_method=NULL;state->delegate_epoch=0; }
 static Word stream_delegate(Word object) { return stream_state(object)->delegate; }
 static Word stream_property(Word object,const char *selector,Word key) {
     struct StreamState *state=stream_state(object);
@@ -331,7 +366,7 @@ static Word stream_property(Word object,const char *selector,Word key) {
         if(!strcmp(name,"kCFStreamPropertySSLPeerTrust") && s->tls && s->tls->trust)value=(Word)s->tls->trust;
         else if(!strcmp(name,"kCFStreamPropertySocketNativeHandle") && s->fd>=0)value=data_with_bytes(external_class("_OBJC_CLASS_$_NSData"),selector,&s->fd,sizeof(s->fd));
         pthread_mutex_unlock(&s->mutex);return value;}
-    if (!strcmp(name,"NSStreamDataWrittenToMemoryStreamKey") && state->output && state->memory) return data_copy(state->memory,"copy");
+    if (!strcmp(name,"NSStreamDataWrittenToMemoryStreamKey") && state->output && state->memory) return metal_object_autorelease(owned_data_copy(state->memory,selector));
     if (!strcmp(name,"NSStreamFileCurrentOffsetKey")) return number_integer(state->position);
     return 0;
 }
@@ -378,7 +413,7 @@ static void stream_schedule(Word object,const char *selector,Word runloop,Word m
     const char *name=string_bytes(mode,selector);if(strcmp(name,"kCFRunLoopDefaultMode") && strcmp(name,"kCFRunLoopCommonModes") && strcmp(name,"NSDefaultRunLoopMode") && strcmp(name,"NSRunLoopCommonModes"))stop("Unsupported stream runloop mode",selector);
     struct StreamState *state=stream_state(object);
     if(state->runloop && state->runloop!=runloop)stop("Stream already belongs to a runloop",selector);
-    if(!state->delivery)state->delivery=loop_function_create(runloop,stream_deliver,state,NULL);
+    if(!state->delivery){metal_object_retain(object);state->delivery=loop_function_create(runloop,stream_deliver,state,stream_delivery_release);}
     state->runloop=runloop;
     if (state->status==2) stream_event(state,1|(state->output ? 4 : 2));
 }
@@ -401,8 +436,10 @@ struct CoreStreamError { intptr_t domain;int32_t code; };
 static struct CoreStreamError core_stream_error(Word object) { Word error=stream_error(object);if(!error)return (struct CoreStreamError){0};const char *domain=string_bytes(error_domain((void *)error),"CFStreamGetError");return (struct CoreStreamError){!strcmp(domain,"NSPOSIXErrorDomain") ? 1 : !strcmp(domain,"NSOSStatusErrorDomain") ? 3 : -1,(int32_t)error_code((void *)error)}; }
 static unsigned char stream_get_buffer(Word object,const char *selector,const unsigned char **buffer,size_t *length) {
     if(buffer)*buffer=NULL;if(length)*length=0;struct StreamState *state=stream_state(object);
-    if(!buffer || !length || state->output || !state->memory || state->position>read_word(state->memory+8))return 0;
-    *length=read_word(state->memory+8)-state->position;*buffer=(const void *)(data_buffer((void *)state->memory)+state->position);return 1;
+    if(!buffer || !length || state->output || !state->memory)return 0;
+    struct DataView data=data_view(state->memory,selector);
+    if(state->position>data.length)return 0;
+    *length=data.length-state->position;*buffer=data.bytes ? data.bytes+state->position : NULL;return 1;
 }
 static const unsigned char *core_stream_buffer(Word object,intptr_t maximum,intptr_t *length) { const unsigned char *buffer=NULL;size_t size=0;if(length)*length=0;if(maximum<=0 || !length || !stream_get_buffer(object,"CFReadStreamGetBuffer",&buffer,&size))return NULL;if(size>(size_t)maximum)size=(size_t)maximum;*length=(intptr_t)size;stream_state(object)->position+=size;return buffer; }
 static Word core_input_file(Word allocator,Word url) { return allocator ? 0 : input_url(external_class("_OBJC_CLASS_$_NSInputStream"),"CFReadStreamCreateWithFile",(void *)url); }

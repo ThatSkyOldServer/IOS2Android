@@ -1,7 +1,4 @@
-/* Darwin ARM64 libc++ uses the alternate 24-byte string representation and a
- * 128-byte mbstate_t. NDK strings/fpos cannot be substituted by renaming alone.
- * ios_base (136), basic_ios (152), and streambuf (64) retain the observed layout;
- * only their compatible narrow-character operations use NDK implementations. */
+/* Darwin libc++ uses alternate string and stream layouts; share only ABI-compatible calls. */
 struct GuestCppString { union { unsigned char small[24]; struct { char *data; size_t size,capacity; } large; }; };
 _Static_assert(sizeof(struct GuestCppString)==24,"Darwin string layout");
 #define CPP_LONG_BIT (UINT64_C(1)<<63)

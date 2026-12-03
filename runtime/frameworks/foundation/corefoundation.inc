@@ -1,11 +1,31 @@
  
 static unsigned char cf_string_cstring(Word,char *,intptr_t,uint32_t);
+/* Foundation's identifier conversion is independent of codec availability. */
+static const uint16_t cf_ns_legacy_encodings[]={0x0600,0x0b01,0x0920,0,0x0201,0x0021,0x0bff,0x0420,0x0202,0x0100,0x0502,0x0500,0x0503,0x0504,0x0501};
+static uint32_t cf_encoding_from_ns(Word encoding) {
+    if (encoding==4) return 0x08000100;
+    if (encoding && encoding<=COUNT(cf_ns_legacy_encodings)) return cf_ns_legacy_encodings[encoding-1];
+    if (encoding==30) return 0;
+    if (encoding==21) return 0x0820;
+    return (encoding&UINT32_C(0x80000000)) ? (uint32_t)(encoding&UINT32_C(0x7fffffff)) : UINT32_MAX;
+}
+static Word cf_encoding_to_ns(uint32_t encoding) {
+    if (encoding==0x0100) return 10;
+    if (encoding==0x08000100) return 4;
+    uint32_t family=encoding&0x0fff;
+    if (!family) return 30;
+    if (family==0x0820) return 21;
+    for (size_t i=0;i<COUNT(cf_ns_legacy_encodings);++i)
+        if (i!=3 && i!=9 && family==cf_ns_legacy_encodings[i]) return i+1;
+    return (Word)(encoding|UINT32_C(0x80000000));
+}
+#include "cf_string_charset.inc"
 static unsigned char core_source_equal(Word,Word);
 static Word core_source_hash(Word),core_source_description(Word);
 static Word cf_array_create(Word allocator,const Word *values,intptr_t count,const void *callbacks) {
     if (allocator || count<0) stop("Invalid arguments","CFArrayCreate");
     if (callbacks) stop("Unsupported callbacks","CFArrayCreate");
-    return new_array(external_class("_OBJC_CLASS_$_NSArray"),"CFArrayCreate",values,(size_t)count);
+    return new_array_storage(external_class("_OBJC_CLASS_$_NSArray"),"CFArrayCreate",values,(size_t)count,0);
 }
 static Word cf_data_create(Word allocator,const void *bytes,intptr_t count) {
     if (allocator || count<0) stop("Invalid arguments","CFDataCreate");
@@ -32,9 +52,11 @@ static Word cf_string_no_copy(Word allocator,const char *bytes,uint32_t encoding
 }
 static Word cf_plist_create(Word allocator,struct HostObject *data,Word options,Word *format,Word *error) {
     if (error) *error=0;
-    if (allocator || !data || options || data->content[0]>UINT32_MAX) return 0;
+    if (allocator || !data || options) return 0;
+    struct DataView view=data_view((Word)data,"CFPropertyListCreateWithData");
+    if (view.length>UINT32_MAX) return 0;
     plist_t root=NULL; plist_format_t parsed=PLIST_FORMAT_NONE;
-    if (plist_from_memory((void *)data_buffer(data),(uint32_t)data->content[0],&root,&parsed)!=PLIST_ERR_SUCCESS) {
+    if (plist_from_memory((const char *)view.bytes,(uint32_t)view.length,&root,&parsed)!=PLIST_ERR_SUCCESS) {
         if (error) serialization_error(error,"Invalid property list"); return 0;
     }
     Word result=plist_object(root,0); plist_free(root);
@@ -123,12 +145,12 @@ static Word cf_hash(Word object) {
 static Word cf_description(Word object) { return object && read_word(object)==(Word)&runloop_source_tag ? core_source_description(object) : object_description(object,"CFCopyDescription"); }
 static Word cf_set_mutable(Word allocator,intptr_t capacity,const Word *callbacks) {
     if (allocator || capacity<0) stop("Invalid arguments","CFSetCreateMutable");
-    /* Object-equality, nonretaining sets bridge directly to NSMutableSet.
-     * Raw-pointer or custom ownership callbacks need their own storage policy. */
+    /* Custom ownership callbacks require separate storage; nonretaining object sets can bridge. */
     if (!callbacks || callbacks[0] || callbacks[1] || callbacks[2] ||
         (callbacks[3] && callbacks[3]!=(Word)cf_description) || callbacks[4]!=(Word)cf_equal ||
         (callbacks[5] && callbacks[5]!=(Word)cf_hash)) stop("Unsupported set callbacks","CFSetCreateMutable");
     struct Sequence *set=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSMutableSet"));
+    set->owns_items=0;
     sequence_reserve(set,(size_t)capacity,"CFSetCreateMutable"); return (Word)set;
 }
 static Word cf_url_percent_escape(Word allocator,Word source,Word leave,Word force,uint32_t encoding) {
@@ -148,11 +170,11 @@ static unsigned char cf_string_transform(Word string,struct GuestRange *range,Wo
     if (selected.location>text.length || selected.length>text.length-selected.location || selected.length>INT32_MAX) {
         free(text.owned); return 0;
     }
-    JNIEnv *env=attached_environment("CFStringTransform"); jclass cls=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment("CFStringTransform"); jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"transformText","(Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;");
     jstring input=(*env)->NewString(env,(const jchar *)text.units+selected.location,(jsize)selected.length);
     jstring identifier=http_java_string(env,transform);
-    jstring output=input && identifier && method ? (*env)->CallObjectMethod(env,activity,method,input,identifier,(jboolean)reverse) : NULL;
+    jstring output=input && identifier && method ? host_call_object(env,method,input,identifier,(jboolean)reverse) : NULL;
     unsigned char success=0;
     if (!(*env)->ExceptionCheck(env) && output) {
         size_t length=(size_t)(*env)->GetStringLength(env,output);
@@ -210,10 +232,10 @@ static Word cf_best_string_language(Word string,struct GuestRange range) {
     if (!string) return 0;
     struct TextView text=text_view(string,"CFStringTokenizerCopyBestStringLanguage");
     if (range.location>text.length || range.length>text.length-range.location || range.length>INT32_MAX) { free(text.owned); return 0; }
-    JNIEnv *env=attached_environment("CFStringTokenizerCopyBestStringLanguage"); jclass cls=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment("CFStringTokenizerCopyBestStringLanguage"); jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"textLanguage","(Ljava/lang/String;)Ljava/lang/String;");
     jstring input=(*env)->NewString(env,(const jchar *)text.units+range.location,(jsize)range.length);
-    jstring output=input && method ? (*env)->CallObjectMethod(env,activity,method,input) : NULL;
+    jstring output=input && method ? host_call_object(env,method,input) : NULL;
     Word language=!(*env)->ExceptionCheck(env) && output ? string_from_java(env,output,"String language") : 0;
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     if (output) (*env)->DeleteLocalRef(env,output);
@@ -225,14 +247,20 @@ static const char *selector_from_string(Word string) { return string_bytes(strin
 static Word string_from_selector(const char *selector) { return selector ? copy_string(selector) : 0; }
 static Word cf_retain(Word object) {
     if (!object) stop("Nil object","CFRetain");
+    if(media_cf_reference(object,1))return object;
+    if(security_reference(object,1))return object;
     if (read_word(object)==(Word)&uuid_tag) __atomic_add_fetch(&((struct CoreUuid *)object)->references,1,__ATOMIC_RELAXED);
     else if (read_word(object)==(Word)&secure_transport_tag) secure_transport_retain(object);
     else if (read_word(object)==(Word)&trust_tag) trust_retain((void *)object);
     else if (drawing_resource_retain(object) || http_message_retain(object) || runloop_source_retain(object)) return object;
+    else if(metal_object_lifetime(object))metal_object_retain(object);
     return object;
 }
 
 static Word resolve_core_import(const char *name) {
+    if (!strcmp(name,"_CFStringConvertNSStringEncodingToEncoding")) return (Word)cf_encoding_from_ns;
+    if (!strcmp(name,"_CFStringConvertEncodingToNSStringEncoding")) return (Word)cf_encoding_to_ns;
+    if (!strcmp(name,"_CFStringConvertEncodingToIANACharSetName")) return (Word)cf_encoding_iana;
     if (!strcmp(name,"_CFAutorelease")) return (Word)core_autorelease;
     if (!strcmp(name,"__NSDictionaryOfVariableBindings")) return (Word)darwin_variable_bindings;
     if (!strcmp(name,"_system")) return (Word)system;
@@ -250,8 +278,8 @@ static Word resolve_core_import(const char *name) {
     if (!strcmp(name,"_CFStringTokenizerCopyBestStringLanguage")) return (Word)cf_best_string_language;
     if (!strcmp(name,"_CFArrayGetCount")) return (Word)array_count;
     if (!strcmp(name,"_CFDataCreate")) return (Word)cf_data_create;
-    if (!strcmp(name,"_CFDataGetBytePtr")) return (Word)data_buffer;
-    if (!strcmp(name,"_CFDataGetLength")) return (Word)array_count;
+    if (!strcmp(name,"_CFDataGetBytePtr")) return (Word)data_bytes;
+    if (!strcmp(name,"_CFDataGetLength")) return (Word)data_length;
     if (!strcmp(name,"_CFStringCreateWithCharacters")) return (Word)cf_string_create;
     if (!strcmp(name,"_CFStringGetCString")) return (Word)cf_string_cstring;
     if (!strcmp(name,"_CFNumberIsFloatType")) return (Word)cf_number_float;

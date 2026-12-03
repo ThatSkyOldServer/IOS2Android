@@ -2,14 +2,11 @@ from pathlib import Path
 import re
 
 DECLARATION = re.compile(r'^(uniform|(?:(?:flat|smooth|centroid) )?(?:in|out))\s+((?:(?:lowp|mediump|highp) )?)(\w+)\s+(\w+)\s*;$', re.M)
+SAMPLER = re.compile(r'([iu]?)sampler(2D|3D|Cube)')
 
 
 def locations(shaders, category):
-    """Color co-occurrence graphs so shared varying names have shared locations.
-
-    All inputs in this exact IPA are scalar/vector single-location declarations.
-    Reject other layouts instead of accidentally overlapping matrix/array slots.
-    """
+    """Assign shared locations to scalar/vector varyings without overlap."""
     graph = {}
     for name, source in shaders.items():
         stage = Path(name).suffix[1:]
@@ -54,7 +51,7 @@ def derive(name, source, varyings, attributes):
         storage, precision, kind, symbol = match.groups()
         io = storage.split()[-1]
         if storage == 'uniform':
-            if kind.startswith('sampler'):
+            if kind.startswith('sampler') or SAMPLER.fullmatch(kind):
                 descriptor_set = 1 if stage == 'vert' else 2
                 binding = sampler_binding
                 sampler_binding += 1
@@ -77,13 +74,8 @@ def derive(name, source, varyings, attributes):
                      'uniform_block': {'name': 'I2AVertexUniforms' if stage == 'vert' else 'I2AFragmentUniforms', 'set': 0, 'binding': 0 if stage == 'vert' else 1}}
 
 
-def native_vertex_flips_y(entry):
-    """Follow the AIR position output, rather than applying a GLES-wide rule.
-
-    The original xlat AIR already negates GLES Y for most passes. Scanout and a few
-    sprites omit that transform. Vulkan's positive viewport needs the opposite
-    sign of the actual Metal output in both cases.
-    """
+def native_vertex_flips_y(entry, source=None):
+    """Infer Y inversion from the AIR position output and corresponding source expression."""
     path = Path(entry['llvm_ir'])
     raw = path.read_bytes()
     text = raw.decode('utf8').replace('\r\n', '\n')
@@ -94,6 +86,36 @@ def native_vertex_flips_y(entry):
     if len(roots) != 1:
         raise ValueError('Unrecognized AIR position assignment')
     assignments = dict(re.findall(r'^\s*(%[\w.]+) = (.+)$', text, re.M))
+
+    def matching_source_scale(expression):
+        # A scale already present in the source is not a Metal Y inversion.
+        # Require both the source write and the AIR load from that same field.
+        product = re.fullmatch(r'fmul(?: fast)? float (%[\w.]+), (%[\w.]+)', expression)
+        source_scale = re.search(r'gl_Position\.y\s*=\s*\(gl_Position\.y\s*\*\s*(\w+)\)\s*;', source or '')
+        if not product or not source_scale:
+            return False
+        for component, scale in (product.groups(), product.groups()[::-1]):
+            scalar = assignments.get(component, '')
+            if not re.fullmatch(r'extractelement <[24] x float> %[\w.]+, i32 1', scalar):
+                continue
+            load = re.match(r'load float, ptr(?: addrspace\(\d+\))? (%[\w.]+),', assignments.get(scale, ''))
+            if not load:
+                continue
+            pointer = re.fullmatch(r'getelementptr inbounds (%[\w.]+), ptr(?: addrspace\(\d+\))? (%[\w.]+), i64 0, i32 (\d+)', assignments.get(load[1], ''))
+            if not pointer:
+                continue
+            signature = re.search(r'^define .*?@' + re.escape(entry['entry']) + r'\((.*?)\) #\d+ \{', text, re.M)
+            if not signature:
+                continue
+            parameters = re.findall(r'(%[\w.]+)(?:,|$)', signature[1])
+            if pointer[2] not in parameters:
+                continue
+            argument = next((a for a in entry['inputs'] if a.get('argument') == parameters.index(pointer[2]) and a['kind'] == 'buffer'), None)
+            fields = argument.get('members', []) if argument else []
+            index = int(pointer[3])
+            if index < len(fields) and fields[index]['name'] == source_scale[1] and fields[index]['type'] == 'float':
+                return True
+        return False
 
     def follow(value, depth=0):
         if depth > 16:
@@ -115,6 +137,8 @@ def native_vertex_flips_y(entry):
                 return True
             if scalar_expression == 'fmul float undef, -1.000000e+00':
                 return True  # The original culled-vertex branch has undef position.
+            if matching_source_scale(scalar_expression):
+                return False
             raise ValueError('Unrecognized AIR clip Y write: ' + scalar_expression)
         if expression.startswith('shufflevector '):
             return False
@@ -183,7 +207,8 @@ def derive_native(name, source, varyings, native):
         storage, precision, kind, symbol = match.groups()
         io = storage.split()[-1]
         if storage == 'uniform':
-            if kind.startswith('sampler'):
+            sampler_type = SAMPLER.fullmatch(kind)
+            if sampler_type:
                 texture = textures.get(symbol)
                 matching_pairs = [pair for pair in entry['sampled_pairs'] if pair['texture'] == symbol]
                 sampler_name = matching_pairs[0]['sampler'] if matching_pairs else '_mtlsmp_' + symbol
@@ -195,11 +220,13 @@ def derive_native(name, source, varyings, native):
                 ti, si = texture['index'], sampler['index']
                 if not isinstance(ti, int) or not isinstance(si, int) or not 0 <= ti < 128 or not 0 <= si < 16:
                     raise ValueError(f'Unsupported native resource index for {symbol}')
-                expected_texture = {'sampler2D': 'texture2d', 'sampler3D': 'texture3d', 'samplerCube': 'texturecube'}[kind]
-                if not texture['type'].startswith(expected_texture + '<'):
-                    raise ValueError(f'Texture dimension mismatch: {symbol}')
+                scalar, dimension = sampler_type.groups()
+                metal_type = re.fullmatch(r'texture(2d|3d|cube)<(\w+)(?:,\s*(?:sample|read|write|read_write))?>', texture['type'])
+                allowed = {'': ('float', 'half'), 'i': ('int', 'short'), 'u': ('uint', 'ushort')}
+                if not metal_type or metal_type[1] != dimension.lower() or metal_type[2] not in allowed[scalar]:
+                    raise ValueError(f'Texture dimension or scalar type mismatch: {symbol}')
                 prologue.extend([
-                    f'layout(set={descriptor_set}, binding={32+ti}) uniform {precision}texture{kind[7:]} _i2a_tex_{symbol};',
+                    f'layout(set={descriptor_set}, binding={32+ti}) uniform {precision}{scalar}texture{dimension} _i2a_tex_{symbol};',
                     f'layout(set={descriptor_set}, binding={160+si}) uniform sampler _i2a_smp_{symbol};',
                     f'#define {symbol} {kind}(_i2a_tex_{symbol}, _i2a_smp_{symbol})'
                 ])
@@ -245,7 +272,7 @@ def derive_native(name, source, varyings, native):
         derived, replaced = re.subn(r'\bvoid\s+main\s*\(\s*(?:void)?\s*\)', 'void i2aOriginalMain()', derived, count=1)
         if replaced != 1:
             raise ValueError('Cannot wrap vertex entry')
-        air_flips_y = native_vertex_flips_y(entry)
+        air_flips_y = native_vertex_flips_y(entry, source)
         y_conversion = '' if air_flips_y else '    gl_Position.y = -gl_Position.y;\n'
         derived += '\nvoid main() {\n    i2aOriginalMain();\n' + y_conversion + '    gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n}\n'
     return derived, {'interfaces': interfaces, 'samplers': sampler_map, 'uniform_mapping': uniform_map,

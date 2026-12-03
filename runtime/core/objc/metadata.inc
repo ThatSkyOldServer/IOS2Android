@@ -18,9 +18,9 @@ static Word device_vendor_identifier(void) {
     static Word identifier;
     if (identifier) return identifier;
     JNIEnv *env=attached_environment("identifierForVendor");
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,type,"vendorIdentifier","()[B");
-    jbyteArray bytes=(*env)->CallObjectMethod(env,activity,method);
+    jbyteArray bytes=host_call_object(env,method);
     (*env)->DeleteLocalRef(env,type);
     if (!bytes || (*env)->GetArrayLength(env,bytes)!=16) stop("Android scoped identifier unavailable","identifierForVendor");
     struct HostObject *uuid=(void *)host_allocate(external_class("_OBJC_CLASS_$_NSUUID"));

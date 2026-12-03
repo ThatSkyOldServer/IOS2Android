@@ -11,8 +11,16 @@ final class TextRenderer {
     private final HashMap<String, Typeface> fonts = new HashMap<>();
     TextRenderer(Context context) { this.context=context; }
     static void link(SpannableStringBuilder text,int start,int end,String url) {
+        link(text,start,end,url,0,0);
+    }
+    static void link(SpannableStringBuilder text,int start,int end,String url,int color,int flags) {
         if (url==null || url.isEmpty() || start>=end) return;
         text.setSpan(new URLSpan(url) {
+            @Override public void updateDrawState(TextPaint paint) {
+                super.updateDrawState(paint);
+                if((flags&1)!=0)paint.setColor(color);
+                if((flags&2)!=0)paint.setUnderlineText((flags&4)!=0);
+            }
             @Override public void onClick(android.view.View view) {
                 try { super.onClick(view); }
                 catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
@@ -31,7 +39,23 @@ final class TextRenderer {
             try { result=Typeface.createFromAsset(context.getAssets(),BuildProfile.BUNDLE_NAME+"/"+file); }
             catch (RuntimeException missing) { result=null; }
         }
-        if (result==null) result=Typeface.create("sans-serif",(bold ? Typeface.BOLD : 0)|(italic ? Typeface.ITALIC : 0));
+        if (result==null) {
+            int weight=bold ? 700 : 400;
+            if(name.startsWith(".SFUI-")) {
+                String style=name.substring(6);
+                switch(style) {
+                    case "Ultralight": weight=100;break;
+                    case "Thin": weight=200;break;
+                    case "Light": weight=300;break;
+                    case "Medium": weight=500;break;
+                    case "Semibold": weight=600;break;
+                    case "Heavy": weight=800;break;
+                    case "Black": weight=900;break;
+                }
+            }
+            Typeface base=Typeface.create("sans-serif",Typeface.NORMAL);
+            result=android.os.Build.VERSION.SDK_INT>=28 ? Typeface.create(base,weight,italic) : Typeface.create(base,(weight>=600 ? Typeface.BOLD : 0)|(italic ? Typeface.ITALIC : 0));
+        }
         fonts.put(key,result); return result;
     }
     float[] fontMetrics(String name, int traits, float size) {
@@ -126,6 +150,12 @@ final class TextRenderer {
         Bitmap bitmap=BitmapFactory.decodeByteArray(bytes,0,bytes.length);
         if (bitmap==null) return null;
         try { return encodeImage(bitmap,jpeg,quality); } finally { bitmap.recycle(); }
+    }
+    static byte[] orientImage(byte[] bytes,int orientation) {
+        if(orientation<0 || orientation>7)return null;if(orientation==0)return bytes;
+        Bitmap source=BitmapFactory.decodeByteArray(bytes,0,bytes.length);if(source==null)return null;Bitmap result=null;
+        try{float[][] axes={{1,0,0,1},{-1,0,0,-1},{0,1,-1,0},{0,-1,1,0},{-1,0,0,1},{1,0,0,-1},{0,1,1,0},{0,-1,-1,0}};float[] a=axes[orientation];Matrix matrix=new Matrix();matrix.setValues(new float[]{a[0],a[1],0,a[2],a[3],0,0,0,1});result=Bitmap.createBitmap(source,0,0,source.getWidth(),source.getHeight(),matrix,true);return encodeImage(result,false,100);}
+        finally{if(result!=null && result!=source)result.recycle();source.recycle();}
     }
     private static byte[] encodeImage(Bitmap bitmap,boolean jpeg,int quality) {
         java.io.ByteArrayOutputStream output=new java.io.ByteArrayOutputStream();

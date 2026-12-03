@@ -17,9 +17,9 @@ static Word characters_predefined(Word cls,const char *selector) {
     pthread_mutex_lock(&character_mutex);
     if (!predefined_characters[kind]) {
         JNIEnv *env=attached_environment(selector);
-        jclass type=(*env)->GetObjectClass(env,activity);
+        jclass type=host_class_local(env);
         jmethodID bitmap=(*env)->GetMethodID(env,type,"characterBitmap","(I)[B");
-        jbyteArray bytes=(*env)->CallObjectMethod(env,activity,bitmap,(jint)kind);
+        jbyteArray bytes=host_call_object(env,bitmap,(jint)kind);
         (*env)->DeleteLocalRef(env,type);
         if (!bytes || (*env)->GetArrayLength(env,bytes)!=CHARACTER_BYTES) {
             pthread_mutex_unlock(&character_mutex); stop("Unicode character database unavailable",selector);

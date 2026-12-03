@@ -28,7 +28,7 @@ static ssize_t audio_source_read(void *context,off64_t offset,void *buffer,size_
     if (size>UINT32_MAX) size=UINT32_MAX;
     pthread_mutex_lock(&file->io_mutex);
     uint32_t actual=0; int32_t result=-1;
-    struct GuestCallBoundary call={.previous=active_guest_call_boundary};
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};
     char previous_stage[sizeof(stage)]; memcpy(previous_stage,stage,sizeof(stage));
     active_guest_call_boundary=&call;
     if (!setjmp(call.environment)) {
@@ -44,7 +44,7 @@ static ssize_t audio_source_size(void *context) {
     struct AudioFileBridge *file=context;
     pthread_mutex_lock(&file->io_mutex);
     int64_t size=-1;
-    struct GuestCallBoundary call={.previous=active_guest_call_boundary};
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};
     char previous_stage[sizeof(stage)]; memcpy(previous_stage,stage,sizeof(stage));
     active_guest_call_boundary=&call;
     if (!setjmp(call.environment)) {

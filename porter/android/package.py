@@ -95,6 +95,52 @@ def merge_library_manifests(template, libraries, application_id):
     return ET.tostring(root, encoding="unicode"), packages
 
 
+def configure_manifest(template, application_id, options):
+    allowed = {'application_id_suffix', 'min_sdk', 'target_sdk', 'max_sdk'}
+    if not isinstance(options, dict) or options.keys() - allowed:
+        raise ValueError('Unknown Android manifest options')
+    if not options:
+        return template
+    android = '{http://schemas.android.com/apk/res/android}'
+    ET.register_namespace('android', android[1:-1])
+    root = ET.fromstring(template)
+    if root.get('package') != application_id:
+        raise ValueError('Android manifest identity changed before configuration')
+    suffix = options.get('application_id_suffix', '')
+    if not isinstance(suffix, str) or (suffix and not re.fullmatch(r'(?:\.[A-Za-z][A-Za-z0-9_]*)+', suffix)):
+        raise ValueError('Invalid Android application_id_suffix')
+    if suffix:
+        installation_id = application_id + suffix
+        root.set('package', installation_id)
+        for provider in root.findall('application/provider'):
+            authorities = provider.get(android + 'authorities')
+            if authorities is not None:
+                provider.set(android + 'authorities', ';'.join(
+                    installation_id + value[len(application_id):]
+                    if value == application_id or value.startswith(application_id + '.') else value
+                    for value in authorities.split(';')))
+    sdk = root.find('uses-sdk')
+    if sdk is None:
+        raise ValueError('Android manifest is missing uses-sdk')
+    fields = {'min_sdk': 'minSdkVersion', 'target_sdk': 'targetSdkVersion', 'max_sdk': 'maxSdkVersion'}
+    for name, attribute in fields.items():
+        if name not in options:
+            continue
+        value = options[name]
+        if name == 'max_sdk' and value is None:
+            sdk.attrib.pop(android + attribute, None)
+        elif type(value) is not int or value < 28:
+            raise ValueError('Android SDK levels must be integers >= 28')
+        else:
+            sdk.set(android + attribute, str(value))
+    minimum = int(sdk.get(android + 'minSdkVersion'))
+    target = int(sdk.get(android + 'targetSdkVersion'))
+    maximum = sdk.get(android + 'maxSdkVersion')
+    if minimum > target or (maximum is not None and minimum > int(maximum)):
+        raise ValueError('Android SDK range is inconsistent')
+    return ET.tostring(root, encoding='unicode')
+
+
 def compile_library_resources(context, manifest, resources, libraries, packages, sources):
     tools = {name: Path(value) for name, value in context.toolchain.items()}
     compiler = tools["sdk"] / "aapt2.exe"
@@ -116,6 +162,21 @@ def compile_library_resources(context, manifest, resources, libraries, packages,
     run(context, *arguments)
 
 
+def guest_orientation(orientations):
+    orientations = frozenset(orientations)
+    names = {"UIInterfaceOrientationPortrait": "portrait",
+             "UIInterfaceOrientationPortraitUpsideDown": "reversePortrait",
+             "UIInterfaceOrientationLandscapeLeft": "landscape",
+             "UIInterfaceOrientationLandscapeRight": "reverseLandscape"}
+    if len(orientations) == 1:
+        return names.get(next(iter(orientations)), "unspecified")
+    if orientations == {"UIInterfaceOrientationPortrait", "UIInterfaceOrientationPortraitUpsideDown"}:
+        return "sensorPortrait"
+    if orientations == {"UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"}:
+        return "sensorLandscape"
+    return "fullSensor" if orientations == names.keys() else "unspecified"
+
+
 def build_host(context, revision, fonts, resources, launch_screen, adapter=None):
     work = context.work
     (work / "r8-mapping.txt").unlink(missing_ok=True)
@@ -132,6 +193,16 @@ def build_host(context, revision, fonts, resources, launch_screen, adapter=None)
         if not context.development:
             code = re.sub(r"\s*// DEVELOPMENT_BEGIN.*?// DEVELOPMENT_END", "", code, flags=re.S)
         (sources / path.name).write_text(code, encoding="utf-8")
+    groups = {}
+    for option in ("application_groups", "keychain_access_groups"):
+        mapping = context.host.get(option, {})
+        if not isinstance(mapping, dict) or any(
+            not isinstance(name, str) or not name or len(name) > 255 or any(ord(c) < 32 for c in name)
+            or not isinstance(owner, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", owner)
+            for name, owner in mapping.items()
+        ):
+            raise ValueError(f"android.host.{option} must map group identifiers to Android owner packages")
+        groups[option] = json.dumps(mapping, separators=(",", ":"), sort_keys=True)
     fields = dict(
         PACKAGE_REVISION=revision,
         BUNDLE_NAME=context.identity.directory,
@@ -142,27 +213,23 @@ def build_host(context, revision, fonts, resources, launch_screen, adapter=None)
         DEFAULTS_DOMAIN=context.storage["defaults_domain"],
         KEYCHAIN_ALIAS=context.storage["keychain_alias"],
         KEYCHAIN_AAD=context.storage["keychain_aad"],
-        HELPSHIFT_CONFIG=json.dumps(context.host.get("helpshift", {}), separators=(",", ":")),
+        APPLICATION_GROUPS=groups["application_groups"],
+        KEYCHAIN_GROUPS=groups["keychain_access_groups"],
         LAUNCH_SCREEN=json.dumps(launch_screen, separators=(",", ":")),
     )
     libraries = prepare_libraries(context)
-    sdk_present = False
-    for library in libraries:
-        for path in library["jars"]:
-            with zipfile.ZipFile(path) as archive:
-                sdk_present |= "com/helpshift/Helpshift.class" in archive.namelist()
-    backend = context.host.get("helpshift", {}).get("backend", "auto")
-    if backend not in ("auto", "sdk", "web", "disabled"):
-        raise ValueError("Unsupported Helpshift backend")
-    if backend == "sdk" and (not sdk_present or not context.host.get("helpshift", {}).get("platform_id")):
-        raise ValueError("Helpshift SDK backend requires Android platform_id and SDK libraries")
     profile = ["package local.ios.host;", "final class BuildProfile {"]
     profile += [
         "static final String " + name + "=" + json.dumps(value) + ";"
         for name, value in fields.items()
     ]
     profile += ["static final boolean DEVELOPMENT=" + str(context.development).lower() + ";"]
-    profile += ["static final boolean HELPSHIFT_SDK=" + str(sdk_present).lower() + ";"]
+    for name, value in (("IMMERSIVE", context.host.get("immersive", False)),
+                        ("KEEP_SCREEN_ON", context.host.get("keep_screen_on", False)),
+                        ("STATUS_BAR_HIDDEN", context.info.get("UIStatusBarHidden", False))):
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} must be a boolean")
+        profile.append(f"static final boolean {name}={str(value).lower()};")
     profile += [
         "private static final String[] FONT_NAMES={"
         + ",".join(json.dumps(r["name"]) for r in fonts)
@@ -191,13 +258,9 @@ def build_host(context, revision, fonts, resources, launch_screen, adapter=None)
         permissions = '<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/><uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>'
         template = template.replace("<queries>", permissions + "<queries>")
     orientations = context.info.get("UISupportedInterfaceOrientations", [])
-    default_orientation = (
-        "landscape"
-        if orientations and all("Landscape" in x for x in orientations)
-        else "unspecified"
-    )
-    orientation = context.host.get("orientation", default_orientation)
-    if orientation not in ("unspecified", "landscape", "portrait", "sensor", "fullSensor", "user"):
+    orientation = context.host.get("orientation", guest_orientation(orientations))
+    if orientation not in ("unspecified", "landscape", "portrait", "sensor", "fullSensor", "user",
+                           "sensorLandscape", "sensorPortrait", "reverseLandscape", "reversePortrait"):
         raise ValueError("Unsupported host orientation")
     values = dict(
         APPLICATION_ID=context.application_id,
@@ -214,6 +277,11 @@ def build_host(context, revision, fonts, resources, launch_screen, adapter=None)
         )
     manifest = work / "AndroidManifest.xml"
     template, packages = merge_library_manifests(template, libraries, context.application_id)
+    manifest_options = adapter.manifest_options(context) if adapter and hasattr(adapter, "manifest_options") else {}
+    configured = context.host.get("manifest", {})
+    if not isinstance(manifest_options, dict) or not isinstance(configured, dict):
+        raise ValueError('Android manifest settings must be objects')
+    template = configure_manifest(template, context.application_id, {**manifest_options, **configured})
     manifest.write_text(template, encoding="utf-8")
     host_options = adapter.host_options(context, sources, manifest) if adapter and hasattr(adapter, "host_options") else {}
     tools = {name: Path(value) for name, value in context.toolchain.items()}
@@ -264,9 +332,7 @@ def build_host(context, revision, fonts, resources, launch_screen, adapter=None)
 
 
 def _write_directory_overlay(package, prefix, overlay, files):
-    for path in sorted(overlay.directory.rglob("*")):
-        if not path.is_file():
-            continue
+    for path in overlay.iter_files():
         target = prefix + path.relative_to(overlay.directory).as_posix()
         member = (
             zipfile.ZipInfo(target, overlay.date_time)
@@ -423,5 +489,7 @@ def build_apk(context, source, manifest, resources, catalog, overlays, native, d
     context.output.mkdir(parents=True, exist_ok=True)
     published = context.output / filename
     with build_lock(context.output):
+        if adapter and hasattr(adapter, "publish_package"):
+            adapter.publish_package(context, candidate, published)
         candidate.replace(published)
     return published

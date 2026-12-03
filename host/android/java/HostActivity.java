@@ -57,23 +57,118 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 
-public final class HostActivity extends Activity {
+public class HostActivity extends Activity {
+    /** Document tasks use the same bridge and guest process as the launcher. */
+    public static final class SceneDocument extends HostActivity {}
+    private static final String SCENE_ID="local.ios.host.sceneIdentifier";
+    private static final java.util.concurrent.atomic.AtomicLong nextHost=new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.LinkedHashMap<Long,HostActivity> sceneHosts=new java.util.LinkedHashMap<>();
+    private final long hostId=nextHost.incrementAndGet();
+    private String sceneIdentifier;
+    private SceneStateStore sceneStateStore;
+    private byte[] pendingSceneState;
+    private boolean sceneBound;
+    private static boolean displayLinksRequested;
+    private static float displayLinksRate;
+    private static HostActivity displayLinkOwner;
+    private static void chooseDisplayLinkOwner(){
+        HostActivity next=null;
+        for(HostActivity host:sceneHosts.values()){
+            if(host.guestLoaded && host.activityState==0){next=host;if(host.hasWindowFocus())break;}
+        }
+        if(displayLinkOwner!=null && displayLinkOwner!=next)displayLinkOwner.frameScheduler.active(false,0);
+        displayLinkOwner=next;
+        NotificationScheduler.attach(next == null ? null : next.notificationDelivery);
+        if(next!=null)next.frameScheduler.active(displayLinksRequested,displayLinksRate);
+    }
+    private native String bindSceneHost(long host,String identifier,int state,boolean externalDisplay);
+    private native String connectSceneHost(long host);
+    private native String unbindSceneHost(long host,boolean discard);
+    private native String updateSceneHost(long host,int state);
+    private native String resizeSceneHost(long host,int width,int height,float scale);
+    private String openSceneTask(String identifier,boolean existing){
+        try{
+            android.app.ActivityManager manager=getSystemService(android.app.ActivityManager.class);
+            if(existing){
+                for(HostActivity host:sceneHosts.values())if(identifier.equals(host.sceneIdentifier)){
+                    manager.moveTaskToFront(host.getTaskId(),0);return null;
+                }
+            }
+            Intent intent=new Intent(this,SceneDocument.class);
+            intent.setData(new android.net.Uri.Builder().scheme("i2a-scene").authority("session").appendPath(identifier).build());
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT|Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);return null;
+        }catch(RuntimeException error){return error.toString();}
+    }
+    private String closeSceneTask(String identifier){
+        for(HostActivity host:sceneHosts.values())if(identifier.equals(host.sceneIdentifier)){host.finishAndRemoveTask();return null;}
+        android.app.ActivityManager manager=getSystemService(android.app.ActivityManager.class);
+        for(android.app.ActivityManager.AppTask task:manager.getAppTasks()){
+            android.net.Uri data=task.getTaskInfo().baseIntent.getData();
+            if(data!=null && "i2a-scene".equals(data.getScheme()) && identifier.equals(data.getLastPathSegment())){task.finishAndRemoveTask();return null;}
+        }
+        return "Scene session has no Android task";
+    }
+    private native byte[] saveSceneState(long host);
+    private native void restoreSceneState(long host,byte[] bytes);
+    @Override public void onSaveInstanceState(Bundle state){
+        super.onSaveInstanceState(state);
+        state.putString(SCENE_ID,sceneIdentifier);
+        byte[] payload=sceneBound && guestKeyboardReady ? saveSceneState(hostId) : pendingSceneState;
+        state.putBoolean("i2a.sceneStateFile",sceneStateStore.save(payload));
+    }
+    private native void focusSceneHost(long host);
+    @Override public void onWindowFocusChanged(boolean focused){
+        super.onWindowFocusChanged(focused);
+        if(sceneBound){
+            if(focused)focusSceneHost(hostId);
+            chooseDisplayLinkOwner();
+        }
+    }
+
     // DEVELOPMENT_BEGIN
     private native void configurePerformanceSampling(boolean enabled);
     private native void configureShaderDiagnostics(boolean enabled);
     private native void configureLabelDiagnostics(boolean enabled);
     private native void sampleCpu(boolean enabled);
     private native void dumpLabelDiagnostics();
+    private boolean controlDiagnostics;
+    private boolean uiDiagnostics;
+    private int uiDiagnosticEvents;
+    private final java.util.HashMap<String,String> uiDiagnosticStates=new java.util.HashMap<>();
+    private final java.util.HashMap<String,Long> uiDiagnosticTimes=new java.util.HashMap<>();
+    private void traceGuestUi(String kind,long token,String state) {
+        if(!uiDiagnostics)return;
+        String key=kind+":"+Long.toHexString(token);
+        if(state.equals(uiDiagnosticStates.get(key)))return;
+        long now=android.os.SystemClock.uptimeMillis();
+        Long previous=uiDiagnosticTimes.get(key);
+        if(previous!=null && now-previous<100 && !kind.startsWith("controller"))return;
+        if(uiDiagnosticEvents>=12000){uiDiagnostics=false;Log.i("I2AGuest","[DIAG-ui] event limit reached");return;}
+        if(uiDiagnosticStates.size()>=512){uiDiagnosticStates.clear();uiDiagnosticTimes.clear();}
+        uiDiagnosticStates.put(key,state);uiDiagnosticTimes.put(key,now);++uiDiagnosticEvents;
+        Log.i("I2AGuest","[DIAG-ui] uptime="+now+" "+key+" "+state);
+    }
+    private void traceGuestWindow(long token,ModalPresenter.ControllerPanel panel) {
+        if(!uiDiagnostics)return;
+        android.view.WindowManager.LayoutParams attributes=panel.getWindow().getAttributes();
+        LabelOverlay overlay=panel.overlay();
+        traceGuestUi("controller-window",token,"frame="+attributes.x+","+attributes.y+","+attributes.width+","+attributes.height+
+            " flags="+Integer.toHexString(attributes.flags)+" dim="+attributes.dimAmount+
+            " root="+overlay.getWidth()+","+overlay.getHeight()+" alpha="+overlay.getAlpha()+" shown="+panel.isShowing());
+    }
     private void configureBusinessDiagnostics(Intent intent) {
         String requested=intent.getStringExtra("businessDiagnostics");
         Set<String> categories=new HashSet<>(Arrays.asList(requested==null ? new String[0] : requested.split(",")));
         boolean capture=categories.contains("capture");
-        configureRenderDiagnostics(capture,compatibilityDirectory());
+        configureRenderDiagnostics(capture,compatibilityDirectory(),intent.getStringExtra("captureShaders"),intent.getIntExtra("captureAfterFrames",60));
         if (!capture) configurePerformanceSampling(categories.contains("performance"));
         configureShaderDiagnostics(categories.contains("shader"));
         configureNetworkDiagnostics(categories.contains("network"));
         configureInterfaceDiagnostics(categories.contains("interfaces"));
         configureLabelDiagnostics(categories.contains("labels"));
+        controlDiagnostics=categories.contains("labels");
+        uiDiagnostics=categories.contains("ui");uiDiagnosticEvents=0;uiDiagnosticStates.clear();uiDiagnosticTimes.clear();
         if (categories.contains("cpu")) {
             sampleCpu(true); mainHandler.postDelayed(()->sampleCpu(false),15000);
         } else sampleCpu(false);
@@ -212,22 +307,49 @@ public final class HostActivity extends Activity {
     private native boolean guestControllerCanDismiss(long token);
     private void showGuestController(long token,int style,float width,float height,float[] anchor,int arrows,boolean animated){mainHandler.post(()->{
         if(isDestroyed()){guestControllerEvent(token,4,0,0);return;}
+        // DEVELOPMENT_BEGIN
+        if(uiDiagnostics)traceGuestUi("controller-show",token,"style="+style+" preferred="+width+","+height+" anchor="+Arrays.toString(anchor)+" arrows="+arrows+" animated="+animated);
+        // DEVELOPMENT_END
         try{ModalPresenter.ControllerPanel panel=new ModalPresenter.ControllerPanel(this,style,width,height,anchor,arrows,new ModalPresenter.ControllerCallback(){
-            public void event(int event,int width,int height){String failure=guestControllerEvent(token,event,width,height);if(failure!=null)guestFailure(failure);if(event==3 || event==4)controllerPanels.remove(token);}
+            public void event(int event,int width,int height){
+                // DEVELOPMENT_BEGIN
+                if(uiDiagnostics){traceGuestUi("controller-event",token,"event="+event+" size="+width+","+height);ModalPresenter.ControllerPanel current=controllerPanels.get(token);if(current!=null)traceGuestWindow(token,current);}
+                // DEVELOPMENT_END
+                String failure=guestControllerEvent(token,event,width,height);if(failure!=null)guestFailure(failure);if(event==3 || event==4)controllerPanels.remove(token);}
             public boolean canDismiss(){return guestControllerCanDismiss(token);}
+            public boolean touch(android.view.MotionEvent event){return hostContainerTouch(token,true,event);}
         });controllerPanels.put(token,panel);panel.show(animated);}
         catch(RuntimeException error){ModalPresenter.ControllerPanel failed=controllerPanels.remove(token);if(failed!=null)failed.close();else guestControllerEvent(token,4,0,0);guestFailure("Unable to present this controller: "+error.getMessage());}
     });}
     private void dismissGuestController(long token,boolean animated){mainHandler.post(()->{ModalPresenter.ControllerPanel panel=controllerPanels.get(token);if(panel!=null)panel.dismiss(animated);else guestControllerEvent(token,3,0,0);});}
-    private void resizeGuestController(long token,float width,float height,float dim){mainHandler.post(()->{ModalPresenter.ControllerPanel panel=controllerPanels.get(token);if(panel!=null)try{panel.resize(width,height,dim);}catch(RuntimeException error){panel.close();guestFailure("Unable to resize this controller: "+error.getMessage());}});}
-    private native long[] bindGuestTableRow(long table,int position,long previous,float width);
+    private void resizeGuestController(long token,float width,float height,float dim){mainHandler.post(()->{ModalPresenter.ControllerPanel panel=controllerPanels.get(token);if(panel!=null)try{
+        // DEVELOPMENT_BEGIN
+        if(uiDiagnostics)traceGuestUi("controller-resize",token,"preferred="+width+","+height+" dim="+dim);
+        // DEVELOPMENT_END
+        panel.resize(width,height,dim);
+        // DEVELOPMENT_BEGIN
+        traceGuestWindow(token,panel);
+        // DEVELOPMENT_END
+        }catch(RuntimeException error){panel.close();guestFailure("Unable to resize this controller: "+error.getMessage());}});}
+    private native long[] bindGuestTableRow(long table,int generation,int position,long previous,float width);
     private native String guestTableEvent(long table,int event,int position,long row,float top,float width,int state);
+    private native String completeTableBatch(long id,boolean finished);
+    private void reportTableBatch(long id,boolean finished){
+        mainHandler.post(()->{String error=completeTableBatch(id,finished);if(error!=null)guestFailure(error);});
+    }
+    private void updateGuestTableBatch(long table,long id,int generation,int[] before,int[] after){
+        mainHandler.post(()->{
+            if(tableContent!=null && !isDestroyed())tableContent.batch(table,id,generation,before,after);
+            else if(before==null)reportTableBatch(id,generation!=-1 && !isDestroyed());
+        });
+    }
     private TableContent tableContent() {
         if(tableContent==null)tableContent=new TableContent(this,new TableContent.Callback(){
-            public long[] bind(long table,int position,long previous,float width){return bindGuestTableRow(table,position,previous,width);}
+            public long[] bind(long table,int generation,int position,long previous,float width){return bindGuestTableRow(table,generation,position,previous,width);}
             public String event(long table,int event,int position,long row,float top,float width,int state){return guestTableEvent(table,event,position,row,top,width,state);}
             public void alpha(long token,android.view.View view,float value){applyGuestAlpha(token,view,value);}
             public void detached(long token){forgetGuestComposition(token);}
+            public void batchComplete(long id,boolean finished){reportTableBatch(id,finished);}
             public void failure(String message){guestFailure(message);}
         });
         return tableContent;
@@ -235,13 +357,30 @@ public final class HostActivity extends Activity {
     private void syncGuestTable(long token,long owner,long background,float[] metrics,int[] options){mainHandler.post(()->{LabelOverlay parent=guestOverlay(owner);if(!isDestroyed() && parent!=null)tableContent().sync(token,parent,background,metrics,options);});}
     private void syncGuestTableRow(long table,long row,float[] metrics,int[] options){mainHandler.post(()->{if(tableContent!=null)tableContent.appearance(table,row,metrics,options);});}
     private void commandGuestTable(long token,int action,int position,float offset,boolean animated,int mode){mainHandler.post(()->{if(tableContent!=null && !isDestroyed())tableContent.command(token,action,position,offset,animated,mode);});}
-    private LabelOverlay guestOverlay(long owner) { if(owner==0)return guestLabelOverlay;ModalPresenter.ControllerPanel panel=controllerPanels.get(owner);return panel!=null ? panel.overlay() : tableContent==null ? null : tableContent.overlay(owner); }
+    private LabelOverlay guestOverlay(long owner) { if(owner==0)return guestLabelOverlay;LabelOverlay field=alertFieldOverlays.get(owner);if(field!=null)return field;ModalPresenter.ControllerPanel panel=controllerPanels.get(owner);return panel!=null ? panel.overlay() : tableContent==null ? null : tableContent.overlay(owner); }
     private final ConcurrentHashMap<Long, TextView> guestLabels = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, android.widget.ImageView> guestControls = new ConcurrentHashMap<>();
     private ViewComposition viewComposition;
+    private GuestWidgets guestWidgets;
+    private android.view.SurfaceView renderSurface;
+    private native String completeDatePicker(long token,double seconds);
+    private GuestWidgets guestWidgets(){
+        if(guestWidgets==null)guestWidgets=new GuestWidgets(this,mainHandler,new GuestWidgets.Callback(){
+            public LabelOverlay overlay(long owner){return guestOverlay(owner);}
+            public android.view.SurfaceView surface(){return renderSurface;}
+            public void bind(long token,android.view.View view){viewComposition().bind(token,view);}
+            public void remove(long token){forgetGuestComposition(token);}
+            public void changed(long token,double seconds){String failure=completeDatePicker(token,seconds);if(failure!=null)guestFailure(failure);}
+        });return guestWidgets;
+    }
+    private void syncGuestWidget(long token,long owner,int kind,int mode,float[] geometry,double[] dates,long window,String zone,int offset,boolean enabled){mainHandler.post(()->{if(!isDestroyed()){
+        // DEVELOPMENT_BEGIN
+        if(uiDiagnostics)traceGuestUi("widget",token,"owner="+Long.toHexString(owner)+" kind="+kind+" mode="+mode+" geometry="+Arrays.toString(geometry)+" window="+Long.toHexString(window)+" enabled="+enabled);
+        // DEVELOPMENT_END
+        guestWidgets().sync(token,owner,kind,mode,geometry,dates,window,zone,offset,enabled);}});}
     private native String completeViewAnimation(long token,int event,boolean completed);
     private android.view.View guestView(long token) {
-        android.view.View view=guestLabels.get(token);if(view==null)view=guestControls.get(token);if(view==null && webContent!=null)view=webContent.view(token);if(view==null && textEditors!=null)view=textEditors.view(token);if(view==null && tableContent!=null)view=tableContent.view(token);if(view==null && viewComposition!=null)view=viewComposition.view(token);return view;
+        android.view.View view=guestLabels.get(token);if(view==null)view=guestControls.get(token);if(view==null && guestWidgets!=null)view=guestWidgets.view(token);if(view==null && webContent!=null)view=webContent.view(token);if(view==null && textEditors!=null)view=textEditors.view(token);if(view==null && tableContent!=null)view=tableContent.view(token);if(view==null && viewComposition!=null)view=viewComposition.view(token);return view;
     }
     private ViewComposition viewComposition() {
         if(viewComposition==null)viewComposition=new ViewComposition(this,new ViewComposition.Callback(){
@@ -260,7 +399,11 @@ public final class HostActivity extends Activity {
     private final ConcurrentHashMap<Long,CompositionUpdate> pendingCompositions=new ConcurrentHashMap<>();
     private void syncGuestComposition(long token,long owner,boolean raw,float[] presentation,float[] clips,long[] clipOwners) {
         if(pendingCompositions.put(token,new CompositionUpdate(owner,raw,presentation,clips,clipOwners))!=null)return;
-        mainHandler.post(()->{CompositionUpdate update=pendingCompositions.remove(token);if(update!=null && !isDestroyed())viewComposition().sync(token,update.owner,update.raw,update.presentation,update.clips,update.clipOwners);});
+        mainHandler.post(()->{CompositionUpdate update=pendingCompositions.remove(token);if(update!=null && !isDestroyed()){
+            // DEVELOPMENT_BEGIN
+            if(uiDiagnostics)traceGuestUi("composition",token,"owner="+Long.toHexString(update.owner)+" raw="+update.raw+" presentation="+Arrays.toString(update.presentation)+" clips="+Arrays.toString(update.clips)+" clipOwners="+Arrays.toString(update.clipOwners));
+            // DEVELOPMENT_END
+            viewComposition().sync(token,update.owner,update.raw,update.presentation,update.clips,update.clipOwners);}});
     }
     private static final class LayerUpdate {
         final long owner;final boolean raw,replace,replacePattern;final float[] metrics,locations;final int[] options,colors;final byte[] image,pattern;
@@ -269,7 +412,11 @@ public final class HostActivity extends Activity {
     private final ConcurrentHashMap<Long,LayerUpdate> pendingLayers=new ConcurrentHashMap<>();
     private void syncGuestLayer(long token,long owner,boolean raw,boolean replace,float[] metrics,int[] options,int[] colors,float[] locations,byte[] image,boolean replacePattern,byte[] pattern) {
         final boolean[] schedule={false};pendingLayers.compute(token,(key,previous)->{schedule[0]=previous==null;return new LayerUpdate(owner,raw,replace || previous!=null && previous.replace,metrics,options,colors,locations,!replace && previous!=null ? previous.image : image,replacePattern || previous!=null && previous.replacePattern,!replacePattern && previous!=null ? previous.pattern : pattern);});
-        if(schedule[0])mainHandler.post(()->{LayerUpdate update=pendingLayers.remove(token);if(update!=null && !isDestroyed())try{viewComposition().layer(token,update.owner,update.raw,update.replace,update.metrics,update.options,update.colors,update.locations,update.image,update.replacePattern,update.pattern);}catch(RuntimeException error){guestFailure("Unable to display the supplied layer: "+error.getMessage());}});
+        if(schedule[0])mainHandler.post(()->{LayerUpdate update=pendingLayers.remove(token);if(update!=null && !isDestroyed())try{
+            // DEVELOPMENT_BEGIN
+            if(uiDiagnostics)traceGuestUi("layer",token,"owner="+Long.toHexString(update.owner)+" raw="+update.raw+" metrics="+Arrays.toString(update.metrics)+" options="+Arrays.toString(update.options)+" colors="+Arrays.toString(update.colors)+" imageBytes="+(update.image==null ? 0 : update.image.length));
+            // DEVELOPMENT_END
+            viewComposition().layer(token,update.owner,update.raw,update.replace,update.metrics,update.options,update.colors,update.locations,update.image,update.replacePattern,update.pattern);}catch(RuntimeException error){guestFailure("Unable to display the supplied layer: "+error.getMessage());}});
     }
     private void animateGuestViews(long[] changed,float[] before,float[] after,long[] tokens,int[] offsets,long[] ancestors,float[] model,float[] framesBefore,float[] framesAfter,long duration,long delay,int options,float damping,float velocity,float repeat,long completion) {
         long requested=android.os.SystemClock.uptimeMillis();mainHandler.post(()->{if(isDestroyed() || startupFailed){if(completion!=0)completeViewAnimation(completion,1,false);return;}viewComposition().animate(changed,before,after,tokens,offsets,ancestors,model,framesBefore,framesAfter,duration,delay,options,damping,velocity,repeat,completion,requested);});
@@ -296,7 +443,7 @@ public final class HostActivity extends Activity {
     private android.text.SpannableStringBuilder createGuestText(String text) { return new android.text.SpannableStringBuilder(text); }
     private float addGuestTextRun(android.text.SpannableStringBuilder text,int start,int end,String name,int traits,float size,int color,int alignment,float spacing,float kern,float baseline) { return guestText.run(text,start,end,name,traits,size,color,alignment,spacing,kern,baseline); }
     private void addGuestTextAttachment(android.text.SpannableStringBuilder text,int index,byte[] png,float[] bounds,boolean template) { guestText.attachment(text,index,png,bounds,template); }
-    private void addGuestTextLink(android.text.SpannableStringBuilder text,int start,int end,String url) { TextRenderer.link(text,start,end,url); }
+    private void addGuestTextLink(android.text.SpannableStringBuilder text,int start,int end,String url,int color,int flags) { TextRenderer.link(text,start,end,url,color,flags); }
     private static final class LabelUpdate {
         final long owner; final CharSequence text; final float[] metrics; final int[] options;
         LabelUpdate(long owner,CharSequence text, float[] metrics, int[] options) { this.owner=owner;this.text=text; this.metrics=metrics; this.options=options; }
@@ -354,10 +501,68 @@ public final class HostActivity extends Activity {
     }
     private float[] measureGuestText(CharSequence text, float size, float limit, int lines, int lineBreak) { return TextRenderer.measure(text,size,limit,lines,lineBreak); }
     private float[] measureGuestAttributedText(CharSequence text,float size,float width,float height,int options){return TextRenderer.measureAttributed(text,size,width,height,options);}
+    private Object createGuestTextLayout(CharSequence text,int start,float size,float width,float height,float padding,int lines,int lineBreak){return new TextKitLayout(text,start,size,width,height,padding,lines,lineBreak);}
+    private double[] guestTextLayoutMetrics(Object layout){return ((TextKitLayout)layout).metrics;}
+    private double[] guestTextLayoutHit(Object layout,float x,float y){return ((TextKitLayout)layout).hit(x,y);}
     private float guestFontScale() { return getResources().getConfiguration().fontScale; }
     private int[] guestInterfaceColors(){ModalPresenter.Palette palette=new ModalPresenter.Palette(this);return new int[]{palette.surface,palette.foreground,palette.muted,palette.accent,palette.field};}
     private int guestLayoutDirection() { return getResources().getConfiguration().getLayoutDirection(); }
+    private float guestScreenBrightness() {
+        float value=getWindow().getAttributes().screenBrightness;
+        if(value>=0 && value<=1)return value;
+        try {
+            value=android.provider.Settings.System.getInt(getContentResolver(),android.provider.Settings.System.SCREEN_BRIGHTNESS)/255f;
+            return Math.max(0f,Math.min(1f,value));
+        } catch(android.provider.Settings.SettingNotFoundException | SecurityException unavailable) { return Float.NaN; }
+    }
+    private int guestInterfaceStyle() { return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES ? 2 : 1; }
+    private int[] guestInterfaceTraits() {
+        Configuration config=getResources().getConfiguration();
+        return new int[]{guestInterfaceStyle(),config.smallestScreenWidthDp>=600 ? 1 : 0,
+            config.screenWidthDp>=600 ? 2 : 1,config.screenHeightDp>=600 ? 2 : 1,
+            android.os.Build.VERSION.SDK_INT>=26 && config.isScreenWideColorGamut() ? 2 : 1,
+            config.getLayoutDirection()==android.view.View.LAYOUT_DIRECTION_RTL ? 2 : 1,
+            Math.round(config.fontScale*1000),android.os.Build.VERSION.SDK_INT>=34 && getSystemService(android.app.UiModeManager.class).getContrast()>.5f ? 1 : 0,
+            android.os.Build.VERSION.SDK_INT>=31 && config.fontWeightAdjustment!=Integer.MAX_VALUE && config.fontWeightAdjustment>=200 ? 1 : 0};
+    }
+    private native void guestTraitsChanged();
     private native String completeControlEvent(long token, int event, boolean highlighted);
+    private static final class GuestProgressDrawable extends android.graphics.drawable.Drawable implements android.graphics.drawable.Animatable {
+        private final android.graphics.Paint paint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private float value,target;
+        private int foreground,track,opacity=255;
+        private android.animation.ValueAnimator animation;
+        void update(int progress,int foreground,int track,boolean animated) {
+            this.foreground=foreground; this.track=track;
+            float next=progress/10000f;
+            if(next!=target) {
+                if(animation!=null) animation.cancel();
+                target=next;
+                if(animated) {
+                    animation=android.animation.ValueAnimator.ofFloat(value,target);
+                    animation.setDuration(250);
+                    animation.addUpdateListener(a->{value=(Float)a.getAnimatedValue();invalidateSelf();});
+                    animation.start();
+                } else value=target;
+            }
+            if(!animated) stop();
+            invalidateSelf();
+        }
+        @Override public void draw(android.graphics.Canvas canvas) {
+            android.graphics.Rect b=getBounds();
+            paint.setColor(track);paint.setAlpha(android.graphics.Color.alpha(track)*opacity/255);canvas.drawRect(b,paint);
+            paint.setColor(foreground);paint.setAlpha(android.graphics.Color.alpha(foreground)*opacity/255);
+            float width=b.width()*value;
+            if(getLayoutDirection()==android.view.View.LAYOUT_DIRECTION_RTL)canvas.drawRect(b.right-width,b.top,b.right,b.bottom,paint);
+            else canvas.drawRect(b.left,b.top,b.left+width,b.bottom,paint);
+        }
+        @Override public void setAlpha(int alpha){opacity=alpha;invalidateSelf();}
+        @Override public void setColorFilter(android.graphics.ColorFilter filter){paint.setColorFilter(filter);invalidateSelf();}
+        @Override public int getOpacity(){return android.graphics.PixelFormat.TRANSLUCENT;}
+        @Override public void start(){}
+        @Override public void stop(){if(animation!=null){animation.cancel();animation=null;}value=target;invalidateSelf();}
+        @Override public boolean isRunning(){return animation!=null && animation.isRunning();}
+    }
     private static final class ControlUpdate {
         final long owner; final byte[] image; final boolean replace; final float[] metrics; final int[] options; final String description;
         ControlUpdate(long owner,byte[] image,boolean replace,float[] metrics,int[] options,String description) { this.owner=owner;this.image=image; this.replace=replace; this.metrics=metrics; this.options=options; this.description=description; }
@@ -379,6 +584,9 @@ public final class HostActivity extends Activity {
     private void applyGuestControl(long token, ControlUpdate update) {
         if(guestContent==null || isDestroyed()) return;
         float[] m=update.metrics; int[] o=update.options;
+        // DEVELOPMENT_BEGIN
+        if(controlDiagnostics && o[2]!=0)Log.i("I2AGuest","[DIAG-control] update token="+Long.toHexString(token)+" owner="+Long.toHexString(update.owner)+" metrics="+java.util.Arrays.toString(m)+" options="+java.util.Arrays.toString(o));
+        // DEVELOPMENT_END
         android.widget.ImageView view=guestControls.get(token);
         if(o[1]==0) {
             if(view!=null) { forgetGuestComposition(token); if(view.getDrawable() instanceof android.graphics.drawable.Animatable) ((android.graphics.drawable.Animatable)view.getDrawable()).stop(); LabelOverlay.detach(view); guestControls.remove(token); view.setImageDrawable(null); }
@@ -387,11 +595,21 @@ public final class HostActivity extends Activity {
         LabelOverlay overlay=guestOverlay(update.owner);if(overlay==null)return;
         if(view==null) {
             if(o[0]==0) return;
-            view=new android.widget.ImageView(this); guestControls.put(token,view);
+            view=new android.widget.ImageView(this){
+                @Override public boolean dispatchTouchEvent(android.view.MotionEvent event){
+                    ControlUpdate current=(ControlUpdate)getTag();
+                    if(event.getActionMasked()==android.view.MotionEvent.ACTION_DOWN && (current==null || current.options[2]==0 || current.options[3]==0))return super.dispatchTouchEvent(event);
+                    return dispatchGuestWidget(this,token,event,super::dispatchTouchEvent);
+                }
+            }; guestControls.put(token,view);
             if(o[8]!=0) view.setImageDrawable(new android.widget.ProgressBar(this).getIndeterminateDrawable().mutate());
+            if(o[11]!=0)view.setImageDrawable(new GuestProgressDrawable());
             final android.widget.ImageView control=view; final boolean[] inside={false};
             view.setOnTouchListener((widget,event)-> {
                 ControlUpdate state=(ControlUpdate)control.getTag();
+                // DEVELOPMENT_BEGIN
+                if(controlDiagnostics && event.getActionMasked()!=android.view.MotionEvent.ACTION_MOVE)Log.i("I2AGuest","[DIAG-control] touch token="+Long.toHexString(token)+" action="+event.getActionMasked()+" point="+event.getX()+","+event.getY()+" enabled="+control.isEnabled());
+                // DEVELOPMENT_END
                 if(state==null || state.options[2]==0 || state.options[3]==0) return false;
                 int action=event.getActionMasked(),code=0; boolean highlighted=false;
                 boolean contains=event.getX()>=0 && event.getY()>=0 && event.getX()<control.getWidth() && event.getY()<control.getHeight();
@@ -414,14 +632,15 @@ public final class HostActivity extends Activity {
         }
         LabelOverlay.attach(overlay,view);
         ControlUpdate old=(ControlUpdate)view.getTag(); float[] p=old==null ? null : old.metrics; int[] q=old==null ? null : old.options;
-        if(update.replace && o[8]==0) {
+        if(update.replace && o[8]==0 && o[11]==0) {
             android.graphics.Bitmap bitmap=update.image==null ? null : android.graphics.BitmapFactory.decodeByteArray(update.image,0,update.image.length);
             if(update.image!=null && bitmap==null) guestFailure("Unable to decode the supplied UIKit image.");
             view.setImageBitmap(bitmap);
         }
         if(o[0]==0 || o[3]==0) { pressedControls.remove(token); if(exclusiveControl==token) exclusiveControl=0; }
-        view.setScaleType(o[8]!=0 || o[5]==1 ? android.widget.ImageView.ScaleType.FIT_CENTER : o[5]==2 ? android.widget.ImageView.ScaleType.CENTER_CROP : o[5]>=4 ? android.widget.ImageView.ScaleType.MATRIX : android.widget.ImageView.ScaleType.FIT_XY);
+        view.setScaleType(o[11]!=0 ? android.widget.ImageView.ScaleType.FIT_XY : o[8]!=0 || o[5]==1 ? android.widget.ImageView.ScaleType.FIT_CENTER : o[5]==2 ? android.widget.ImageView.ScaleType.CENTER_CROP : o[5]>=4 ? android.widget.ImageView.ScaleType.MATRIX : android.widget.ImageView.ScaleType.FIT_XY);
         android.graphics.drawable.Drawable image=view.getDrawable();
+        if(image instanceof GuestProgressDrawable){image.setLayoutDirection(view.getLayoutDirection());((GuestProgressDrawable)image).update(o[12],o[13],o[14],o[15]!=0 && o[0]!=0 && m[4]>0);}
         if(o[8]==0 && o[5]>=4 && image!=null && image.getIntrinsicWidth()>0 && image.getIntrinsicHeight()>0) {
             int mode=o[5]; float x=mode==7 || mode==9 || mode==11 ? 0 : mode==8 || mode==10 || mode==12 ? m[2]-m[7] : (m[2]-m[7])/2;
             float y=mode==5 || mode==9 || mode==10 ? 0 : mode==6 || mode==11 || mode==12 ? m[3]-m[8] : (m[3]-m[8])/2;
@@ -528,6 +747,37 @@ public final class HostActivity extends Activity {
         if (text == null) clipboard.clearPrimaryClip();
         else clipboard.setPrimaryClip(android.content.ClipData.newPlainText("I2A", text));
     }
+    private synchronized boolean guestNamedPasteboard(String name, int operation, String text) {
+        SharedPreferences store=getSharedPreferences(BuildProfile.RUNTIME_PREFERENCES+".pasteboards",MODE_PRIVATE);
+        String present="present:"+name, content="text:"+name;
+        if(operation==0)return store.getBoolean(present,false);
+        SharedPreferences.Editor editor=store.edit();
+        if(operation==2 || operation==3){String prefix=namedPasteboardDataPrefix(name);for(String key:store.getAll().keySet())if(key.startsWith(prefix))editor.remove(key);}
+        if(operation==3)editor.remove(present).remove(content);
+        else {
+            editor.putBoolean(present,true);
+            if(operation==2){if(text==null)editor.remove(content);else editor.putString(content,text);}
+        }
+        return editor.commit();
+    }
+    private synchronized String guestNamedPasteboardText(String name) {
+        return getSharedPreferences(BuildProfile.RUNTIME_PREFERENCES+".pasteboards",MODE_PRIVATE).getString("text:"+name,null);
+    }
+    private String namedPasteboardDataPrefix(String name) {
+        return "data:"+android.util.Base64.encodeToString(name.getBytes(StandardCharsets.UTF_8),android.util.Base64.NO_WRAP)+":";
+    }
+    private synchronized byte[] guestNamedPasteboardData(String name,String type) {
+        String value=getSharedPreferences(BuildProfile.RUNTIME_PREFERENCES+".pasteboards",MODE_PRIVATE).getString(namedPasteboardDataPrefix(name)+type,null);
+        return value==null ? null : android.util.Base64.decode(value,android.util.Base64.NO_WRAP);
+    }
+    private synchronized boolean guestNamedPasteboardData(String name,String type,byte[] data) {
+        SharedPreferences store=getSharedPreferences(BuildProfile.RUNTIME_PREFERENCES+".pasteboards",MODE_PRIVATE);
+        SharedPreferences.Editor editor=store.edit();String prefix=namedPasteboardDataPrefix(name);
+        for(String key:store.getAll().keySet())if(key.startsWith(prefix))editor.remove(key);
+        editor.remove("text:"+name).putBoolean("present:"+name,true);
+        editor.putString(prefix+type,android.util.Base64.encodeToString(data,android.util.Base64.NO_WRAP));
+        return editor.commit();
+    }
     private ShareSheet shares;
     private native String completeGuestShare(long token, int result);
     private void showGuestShare(long token, String text, byte[][] data, String[] paths, String[] exclusions) {
@@ -581,6 +831,7 @@ public final class HostActivity extends Activity {
     private float[] guestFontMetrics(String name, int traits, float size) { return guestText.fontMetrics(name, traits, size); }
     private byte[] renderGuestImage(int width, int height, double scale, boolean opaque, double[] commands, byte[][] images) { return TextRenderer.renderImage(width,height,(float)scale,opaque,commands,images); }
     private byte[] convertGuestImage(byte[] image, boolean jpeg, int quality) { return TextRenderer.convertImage(image,jpeg,quality); }
+    private byte[] orientGuestImage(byte[] image,int orientation) { return TextRenderer.orientImage(image,orientation); }
     private byte[] guestFontBytes(String name) { return guestText.fontBytes(name); }
     private void syncGuestInput(long token, String text, int keyboard, int returnKey, int capitals, boolean secure, boolean showKeyboard) {
         mainHandler.post(() -> {
@@ -626,7 +877,7 @@ public final class HostActivity extends Activity {
             guestInput.clearFocus(); guestContent.setFocusableInTouchMode(true); guestContent.requestFocus();
         });
     }
-    private native String deliverTouches(int action, int changed, long timestamp, int[] ids, float[] positions);
+    private native String deliverTouches(long host,int action, int changed, long timestamp, int[] ids, float[] positions);
     private double[] gestureConfiguration() {
         android.view.ViewConfiguration configuration = android.view.ViewConfiguration.get(this);
         return new double[]{configuration.getScaledTouchSlop()/getResources().getDisplayMetrics().density,
@@ -645,20 +896,21 @@ public final class HostActivity extends Activity {
                 positions[i * 4] = event.getHistoricalX(i, h); positions[i * 4 + 1] = event.getHistoricalY(i, h);
                 positions[i * 4 + 2] = event.getHistoricalPressure(i, h); positions[i * 4 + 3] = event.getToolType(i);
             }
-            String failure = deliverTouches(action, -1, event.getHistoricalEventTime(h), ids, positions);
+            String failure = deliverTouches(hostId,action, -1, event.getHistoricalEventTime(h), ids, positions);
             if (failure != null) { guestFailure(failure); return true; }
         }
         for (int i = 0; i < count; i++) {
             positions[i * 4] = event.getX(i); positions[i * 4 + 1] = event.getY(i);
             positions[i * 4 + 2] = event.getPressure(i); positions[i * 4 + 3] = event.getToolType(i);
         }
-        String failure = deliverTouches(action, event.getPointerId(event.getActionIndex()), event.getEventTime(), ids, positions);
+        String failure = deliverTouches(hostId,action, event.getPointerId(event.getActionIndex()), event.getEventTime(), ids, positions);
         if (failure != null) guestFailure(failure);
         return true;
     }
     private void cancelGuestTouches() {
         if (!guestLoaded || startupFailed) return;
-        String failure = deliverTouches(3, -1, android.os.SystemClock.uptimeMillis(), new int[0], new float[0]);
+        widgetTouches.cancelAll();
+        String failure = deliverTouches(hostId,3, -1, android.os.SystemClock.uptimeMillis(), new int[0], new float[0]);
         if (failure != null) guestFailure(failure);
     }
     private FrameScheduler frameScheduler;
@@ -721,13 +973,13 @@ public final class HostActivity extends Activity {
             }
         });
     }
-    private native void setRenderSurface(android.view.Surface surface, int width, int height);
+    private native void setRenderSurface(long host,android.view.Surface surface, int width, int height);
     // DEVELOPMENT_BEGIN
-    private native void configureRenderDiagnostics(boolean enabled, String directory);
+    private native void configureRenderDiagnostics(boolean enabled, String directory, String shaders, int frames);
     private native void configureNetworkDiagnostics(boolean enabled);
     private native void configureInterfaceDiagnostics(boolean enabled);
     // DEVELOPMENT_END
-    private void setDisplayLinksActive(boolean active,float rate) { frameScheduler.active(active,rate); }
+    private void setDisplayLinksActive(boolean active,float rate) { mainHandler.post(()->{displayLinksRequested=active;displayLinksRate=rate;chooseDisplayLinkOwner();}); }
     private int motionSensorMask() {
         android.hardware.SensorManager manager = (android.hardware.SensorManager)getSystemService(SENSOR_SERVICE);
         if (manager == null) return 0;
@@ -738,7 +990,7 @@ public final class HostActivity extends Activity {
         if (motion != null && motion.available()) mask |= 8;
         return mask;
     }
-    private native String startGuest(String filesDirectory);
+    private native String startGuest(long host,String filesDirectory);
     static native int configureCrashLog(String path);
     private native void updateSystemSnapshot(int width, int height, float scale, int rotation, boolean tablet, float battery, int batteryState, boolean lowPower);
     private native String updateApplicationState(int state);
@@ -837,11 +1089,27 @@ public final class HostActivity extends Activity {
     private final BroadcastReceiver batteryMonitor = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) { if (guestLoaded) updateSystemSnapshot(); }
     };
-    private int activityState = 2;
-    private native String runOperation(long token);
+    private volatile int activityState = 2;
+    private static native String runOperation(long token);
     private final ExecutorService operationWorkers = Executors.newCachedThreadPool();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private HelpshiftBridge helpshift;
+    private native String deliverWidgetTouches(long host,long root,long stream,long packet,int action,int changed,long time,int[] ids,float[] positions);
+    private final WidgetTouches widgetTouches=new WidgetTouches(mainHandler,new WidgetTouches.Bridge(){
+        public String sample(long root,long stream,long packet,int action,int changed,long time,int[] ids,float[] positions){
+            return deliverWidgetTouches(hostId,root,stream,packet,action,changed,time,ids,positions);
+        }
+        public void failed(String error){guestFailure(error);}
+    });
+    static boolean dispatchGuestWidget(android.view.View view,long root,android.view.MotionEvent event,WidgetTouches.Delivery delivery){
+        android.content.Context context=view.getContext();
+        while(context instanceof android.content.ContextWrapper && !(context instanceof HostActivity))
+            context=((android.content.ContextWrapper)context).getBaseContext();
+        if(!(context instanceof HostActivity))return delivery.dispatch(event);
+        HostActivity host=(HostActivity)context;
+        if(!host.sceneBound || !host.guestLoaded || host.startupFailed)return delivery.dispatch(event);
+        return host.widgetTouches.dispatch(view,root,event,delivery);
+    }
+    private void widgetTouchDecision(long stream,long packet,boolean cancelled){widgetTouches.decision(stream,packet,cancelled);}
     private WebContent webContent;
     private native long webViewEvent(long token,int event,long operation,String data);
     private WebContent webContent() {
@@ -853,18 +1121,28 @@ public final class HostActivity extends Activity {
         return webContent;
     }
     private void webCommand(long token,String action,String payload) { mainHandler.post(()-> { if(!isDestroyed() && guestLabelOverlay!=null)webContent().command(token,action,payload); }); }
+    private native String completeWebDataRemoval(long completion,boolean success);
+    private void removeGuestWebData(int types,long completion) {
+        if(!mainHandler.post(()->{
+            final boolean[] answered={false};
+            android.webkit.ValueCallback<Boolean> done=success->{if(answered[0])return;answered[0]=true;String failure=completeWebDataRemoval(completion,Boolean.TRUE.equals(success));if(failure!=null)guestFailure(failure);};
+            try{if(isDestroyed())done.onReceiveValue(false);else webContent().removeData(types,done);}
+            catch(RuntimeException | LinkageError failure){done.onReceiveValue(false);}
+        }))
+            throw new IllegalStateException("Web data removal Looper unavailable");
+    }
     private void syncGuestWeb(long token,long owner,float[] metrics,int[] options) { mainHandler.post(()-> { LabelOverlay overlay=guestOverlay(owner);if(!isDestroyed() && overlay!=null)webContent().sync(token,overlay,metrics,options); }); }
-    private native void deliverHelpshiftEvent(String event,String data);
-    private void helpshiftCommand(String operation,String data) {
-        mainHandler.post(()-> {
-            if (isDestroyed() || isFinishing()) return;
-            try {
-                if (helpshift==null) helpshift=new HelpshiftBridge(this,mainHandler,this::deliverHelpshiftEvent);
-                helpshift.command(operation,data);
-            } catch (Exception failure) { Log.w("I2AHost","Helpshift bridge initialization failed"); }
+    private static final Handler processHandler = new Handler(Looper.getMainLooper());
+    private static final ExecutorService processWorkers = Executors.newCachedThreadPool();
+    private static final HttpTransport http = new HttpTransport(processHandler, processWorkers, HostActivity::reportProcessFailure);
+    private static void reportProcessFailure(String message) {
+        processHandler.post(() -> {
+            HostActivity host = displayLinkOwner;
+            if (host != null) host.guestFailure(message);
+            else { CrashLog.record(message, null); Log.e("I2AGuest", message); }
         });
     }
-    private final HttpTransport http = new HttpTransport(mainHandler, operationWorkers, this::guestFailure);
+
     private final AudioOutput sound = new AudioOutput(mainHandler, this::guestFailure);
     private AudioSession audioSession;
     private PhotoLibrary photos;
@@ -882,6 +1160,7 @@ public final class HostActivity extends Activity {
     private void cancelPhotoRequest(long token){photos.cancel(token);}
     private native String completePhotoWrite(long token, long code, String description);
     private void saveGuestPhoto(long token, byte[] bytes) { photos.save(token, bytes); }
+    private void saveGuestVideo(long token,String path) { photos.saveVideo(token,path); }
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
         if (photos != null) photos.permissionResult(request, results);
@@ -889,13 +1168,28 @@ public final class HostActivity extends Activity {
         if (request == NOTIFICATION_PERMISSION) completeNotificationPermissions();
     }
     private CredentialStore keychain;
-    private byte[] keychainRead() throws java.security.GeneralSecurityException, IOException { return keychain.read(); }
-    private void keychainWrite(byte[] data) throws java.security.GeneralSecurityException, IOException { keychain.write(data); }
+    private ApplicationGroups applicationGroups;
+    private synchronized ApplicationGroups groups() { if(applicationGroups==null)applicationGroups=new ApplicationGroups(this);return applicationGroups; }
+    private String applicationGroupContainer(String group) { return groups().container(group); }
+    private boolean applicationGroupConfigured(String group) { return groups().configured(group); }
+    private boolean applicationGroupWritable(String path) { return groups().writable(path); }
+    private boolean keychainGroupAllowed(String group) { return groups().keychainAllowed(group); }
+    private void keychainBegin(String group) throws IOException { groups().beginKeychain(group,keychain); }
+    private void keychainEnd() throws IOException { groups().endKeychain(); }
+    private byte[] keychainRead() throws java.security.GeneralSecurityException, IOException { return groups().keychain().read(); }
+    private void keychainWrite(byte[] data) throws java.security.GeneralSecurityException, IOException { groups().keychain().write(data); }
     private boolean keychainUnlocked() { return keychain.unlocked(); }
     private boolean keychainAfterFirstUnlock() { return keychain.afterFirstUnlock(); }
-    private byte[][] generateRsaPair(int bits) throws java.security.GeneralSecurityException { return RsaKeys.generatePair(bits); }
-    private java.security.Key importRsaKey(byte[] data, boolean privateKey) throws java.security.GeneralSecurityException { return RsaKeys.importKey(data, privateKey); }
-    private int rsaKeyBits(java.security.Key key) { return RsaKeys.bitLength(key); }
+    private byte[][] generateSecurityPair(int bits, boolean ec) throws java.security.GeneralSecurityException { return ec ? EcKeys.generatePair(bits) : RsaKeys.generatePair(bits); }
+    private java.security.Key importSecurityKey(byte[] data, boolean privateKey, boolean ec) throws java.security.GeneralSecurityException { return ec ? EcKeys.importKey(data, privateKey) : RsaKeys.importKey(data, privateKey); }
+    private int securityKeyBits(java.security.Key key) { return key instanceof java.security.interfaces.RSAKey ? RsaKeys.bitLength(key) : EcKeys.supported(key) ? EcKeys.bits(key) : 0; }
+    private java.security.Key securityPublicKey(java.security.Key key) throws java.security.GeneralSecurityException { return key instanceof java.security.interfaces.RSAKey ? RsaKeys.publicKey(key) : EcKeys.publicKey(key); }
+    private byte[] securityExportKey(java.security.Key key) throws java.security.GeneralSecurityException { return key instanceof java.security.interfaces.RSAKey ? RsaKeys.exportKey(key) : EcKeys.exportKey(key); }
+    private byte[] ecSign(java.security.Key key,String algorithm,byte[] data) throws java.security.GeneralSecurityException { return EcKeys.sign(key,algorithm,data); }
+    private boolean ecVerify(java.security.Key key,String algorithm,byte[] data,byte[] signature) throws java.security.GeneralSecurityException { return EcKeys.verify(key,algorithm,data,signature); }
+    private byte[] ecExchange(java.security.Key key,java.security.Key peer) throws java.security.GeneralSecurityException { return EcKeys.exchange(key,peer); }
+    private int validateRevocation(X509Certificate[] chain,X509Certificate[] anchors,boolean only,int flags) { return TrustPolicies.evaluate(chain,anchors,only,flags); }
+    private byte[] rsaCrypt(java.security.Key key, int padding, byte[] data, boolean decrypt) throws java.security.GeneralSecurityException { return RsaKeys.crypt(key, padding, data, decrypt); }
     private byte[] rsaSign(java.security.Key key, int padding, byte[] data) throws java.security.GeneralSecurityException { return RsaKeys.sign(key, padding, data); }
     private boolean rsaVerify(java.security.Key key, int padding, byte[] data, byte[] signature) throws java.security.GeneralSecurityException { return RsaKeys.verify(key, padding, data, signature); }
     private int audioSessionConfigure(int property, double value) { return audioSession.configure(property, value); }
@@ -912,13 +1206,13 @@ public final class HostActivity extends Activity {
     private double audioProperty(long token, int property) { return sound.property(token, property); }
     private boolean audioSeek(long token,double seconds) { return sound.seek(token,seconds); }
     private boolean audioLoops(long token,int loops) { return sound.loops(token,loops); }
-    private void startConnection(long token) { http.start(token); }
-    private void sendConnectionSynchronously(long token) { http.sendSynchronously(token); }
-    private void cancelConnection(long token) { http.cancel(token); }
-    private void resolveConnectionAuthentication(long token, int disposition) { http.resolveAuthentication(token, disposition); }
-    private void resolveConnectionDecision(long token, int disposition) { http.resolveDecision(token, disposition); }
-    private void suspendConnection(long token, boolean suspended) { http.suspend(token, suspended); }
-    private String cookieCommand(long token,String operation,String json) throws Exception { return http.cookieCommand(token,operation,json); }
+    private static void startConnection(long token) { http.start(token); }
+    private static void sendConnectionSynchronously(long token) { http.sendSynchronously(token); }
+    private static void cancelConnection(long token) { http.cancel(token); }
+    private static void resolveConnectionAuthentication(long token, int disposition) { http.resolveAuthentication(token, disposition); }
+    private static void resolveConnectionDecision(long token, int disposition) { http.resolveDecision(token, disposition); }
+    private static void suspendConnection(long token, boolean suspended) { http.suspend(token, suspended); }
+    private static String cookieCommand(long token,String operation,String json) throws Exception { return http.cookieCommand(token,operation,json); }
     private native String completeAnimation(long block,boolean completed);
     private native String completeAlert(long alert, int action);
     private native String editAlertField(long alert, int index, String value);
@@ -945,24 +1239,44 @@ public final class HostActivity extends Activity {
         });
     }
     private final ConcurrentHashMap<Long, ModalPresenter> guestAlerts = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long,LabelOverlay> alertFieldOverlays=new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long,long[]> alertFieldTokens=new ConcurrentHashMap<>();
+    private native String alertFieldEvent(long alert,long field,int event,int width,int height);
+    private native String deliverViewTouches(long field,int action,int changed,long time,int[] pointers,float[] coordinates);
+    private native String deliverControllerTouches(long token,int action,int changed,long time,int[] pointers,float[] coordinates);
+    private boolean hostContainerTouch(long token,boolean controller,android.view.MotionEvent event){
+        int count=event.getPointerCount(),action=event.getActionMasked();int[] pointers=new int[count];float[] coordinates=new float[count*4];for(int i=0;i<count;i++)pointers[i]=event.getPointerId(i);
+        int history=action==android.view.MotionEvent.ACTION_MOVE ? event.getHistorySize() : 0;
+        for(int sample=0;sample<=history;sample++){boolean current=sample==history;for(int i=0;i<count;i++){coordinates[i*4]=current ? event.getX(i) : event.getHistoricalX(i,sample);coordinates[i*4+1]=current ? event.getY(i) : event.getHistoricalY(i,sample);coordinates[i*4+2]=current ? event.getPressure(i) : event.getHistoricalPressure(i,sample);coordinates[i*4+3]=event.getToolType(i);}
+            long time=current ? event.getEventTime() : event.getHistoricalEventTime(sample);int changed=current ? event.getPointerId(event.getActionIndex()) : -1;
+            String failure=controller ? deliverControllerTouches(token,action,changed,time,pointers,coordinates) : deliverViewTouches(token,action,changed,time,pointers,coordinates);if(failure!=null){guestFailure(failure);break;}}
+        return true;
+    }
+    private void forgetAlertFields(long token){long[] fields=alertFieldTokens.remove(token);if(fields!=null)for(long field:fields)alertFieldOverlays.remove(field);}
+    private void syncGuestAlertField(long alert,long field,String value,float left,float right,boolean enabled,int focus){mainHandler.post(()->{ModalPresenter dialog=guestAlerts.get(alert);if(dialog!=null)dialog.fieldState(field,value,left,right,enabled,focus);});}
     private void selectGuestAlert(long token, ModalPresenter dialog, int action) {
         if (!guestAlerts.remove(token,dialog)) return;
         String failure=completeAlert(token,action);
         dialog.dismiss();
         if (failure!=null) guestFailure(failure);
         failure=completeAlert(token,-3);
+        forgetAlertFields(token);
         if (failure!=null) guestFailure(failure);
     }
-    private void showGuestAlert(long token, int style, int cancel, String title, String message, String[] actions, boolean[] enabled, int[] styles, String[] values, String[] hints, int[] options) {
+    private void showGuestAlert(long token, int style, int cancel, String title, String message, String[] actions, boolean[] enabled, int[] styles, String[] values, String[] hints, int[] options,long[] fields) {
         mainHandler.post(() -> {
             if (isFinishing() || isDestroyed()) return;
-            ModalPresenter dialog = new ModalPresenter(this,style,cancel,title,message,actions,enabled,styles,values,hints,options,
+            ModalPresenter dialog = new ModalPresenter(this,style,cancel,title,message,actions,enabled,styles,values,hints,options,fields,
                 (index,value) -> editAlertField(token,index,value),
+                new ModalPresenter.FieldEvents(){
+                    public void event(long field,int event,int width,int height){String failure=alertFieldEvent(token,field,event,width,height);if(failure!=null)guestFailure(failure);}
+                    public boolean touch(long field,android.view.MotionEvent event){return hostContainerTouch(field,false,event);}
+                },
                 action -> {
                     ModalPresenter current=guestAlerts.get(token);
                     if (current!=null) selectGuestAlert(token,current,action);
                 });
-            guestAlerts.put(token,dialog); dialog.show();
+            guestAlerts.put(token,dialog);alertFieldTokens.put(token,fields);for(long field:fields)alertFieldOverlays.put(field,dialog.fieldOverlay(field));dialog.show();
             String failure=completeAlert(token,-1);
             if (failure!=null) guestFailure(failure);
         });
@@ -982,6 +1296,7 @@ public final class HostActivity extends Activity {
             ModalPresenter dialog=guestAlerts.remove(token);
             if (dialog!=null) dialog.dismiss();
             finishGuestModalDismiss(token,completion);
+            forgetAlertFields(token);
         });
     }
     private void finishGuestModalDismiss(long token,long completion) {
@@ -994,20 +1309,20 @@ public final class HostActivity extends Activity {
         mainHandler.post(() -> getWindow().getDecorView().performHapticFeedback(
             kind == 2 ? android.view.HapticFeedbackConstants.LONG_PRESS : android.view.HapticFeedbackConstants.KEYBOARD_TAP));
     }
-    private native String runGuestWork(long token, int generation);
-    private final ConcurrentHashMap<Long, Runnable> scheduledGuestWork = new ConcurrentHashMap<>();
-    private synchronized void scheduleGuestWork(long token, int generation, long milliseconds) {
+    private static native String runGuestWork(long token, int generation);
+    private static final ConcurrentHashMap<Long, Runnable> scheduledGuestWork = new ConcurrentHashMap<>();
+    private static synchronized void scheduleGuestWork(long token, int generation, long milliseconds) {
         Runnable previous = scheduledGuestWork.remove(token);
-        if (previous != null) mainHandler.removeCallbacks(previous);
+        if (previous != null) processHandler.removeCallbacks(previous);
         Runnable action = new Runnable() {
             @Override public void run() {
                 if (!scheduledGuestWork.remove(token, this)) return;
                 String failure = runGuestWork(token, generation);
-                if (failure != null) guestFailure(failure);
+                if (failure != null) reportProcessFailure(failure);
             }
         };
         scheduledGuestWork.put(token, action);
-        mainHandler.postDelayed(action, milliseconds);
+        processHandler.postDelayed(action, milliseconds);
     }
     private final ConcurrentHashMap<Long, BackgroundTask> backgroundTasks = new ConcurrentHashMap<>();
     private static final class ProcessActivity {
@@ -1034,6 +1349,7 @@ public final class HostActivity extends Activity {
     private static final class BackgroundTask {
         final PowerManager.WakeLock wakeLock;
         final Runnable expiration;
+        volatile long deadline;
         BackgroundTask(PowerManager.WakeLock wakeLock, Runnable expiration) { this.wakeLock = wakeLock; this.expiration = expiration; }
     }
 
@@ -1055,9 +1371,17 @@ public final class HostActivity extends Activity {
     private boolean armBackgroundTask(BackgroundTask task) {
         try { task.wakeLock.acquire(31_000L); }
         catch (SecurityException denied) { return false; }
+        task.deadline = android.os.SystemClock.elapsedRealtime() + 30_000L;
         mainHandler.removeCallbacks(task.expiration);
         mainHandler.postDelayed(task.expiration, 30_000L);
         return true;
+    }
+
+    private double backgroundTimeRemaining() {
+        if (activityState != 2) return Double.MAX_VALUE;
+        long deadline = 0;
+        for (BackgroundTask task : backgroundTasks.values()) deadline = Math.max(deadline, task.deadline);
+        return Math.max(0L, deadline - android.os.SystemClock.elapsedRealtime()) / 1000.0;
     }
 
     private void endBackgroundTask(long identifier) {
@@ -1075,7 +1399,8 @@ public final class HostActivity extends Activity {
 
     private void updateGuestApplicationState() {
         if (!guestLoaded) return;
-        String failure = updateApplicationState(activityState);
+        String failure=updateSceneHost(hostId,activityState);
+        chooseDisplayLinkOwner();
         if (failure != null) guestFailure(failure);
     }
 
@@ -1100,6 +1425,7 @@ public final class HostActivity extends Activity {
         updateSystemSnapshot(metrics.widthPixels, metrics.heightPixels, metrics.density,
             getWindowManager().getDefaultDisplay().getRotation(), getResources().getConfiguration().smallestScreenWidthDp >= 600,
             level, state, power != null && power.isPowerSaveMode());
+        guestTraitsChanged();
         updateGuestStatusBarSnapshot(getWindow().getDecorView().getRootWindowInsets());
     }
     private String systemProxySettings() {
@@ -1161,6 +1487,12 @@ public final class HostActivity extends Activity {
     }
 
     @Override public void onDestroy() {
+        widgetTouches.close();
+        if(sceneBound){
+            String failure=unbindSceneHost(hostId,isFinishing() && !isChangingConfigurations());
+            if(failure!=null)guestFailure(failure);
+            sceneBound=false;sceneHosts.remove(hostId);chooseDisplayLinkOwner();
+        }
         if(Build.VERSION.SDK_INT>=29 && thermalMonitor!=null){PowerManager power=getSystemService(PowerManager.class);if(power!=null)try{power.removeThermalStatusListener(thermalMonitor);}catch(RuntimeException ignored){}thermalMonitor=null;}
         if(batteryMonitorRegistered){try{unregisterReceiver(batteryMonitor);}catch(IllegalArgumentException ignored){}batteryMonitorRegistered=false;}
         if(networkMonitor!=null){ConnectivityManager manager=(ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE);if(manager!=null)try{manager.unregisterNetworkCallback(networkMonitor);}catch(RuntimeException ignored){}networkMonitor=null;}
@@ -1171,7 +1503,8 @@ public final class HostActivity extends Activity {
         if(tableContent!=null)tableContent.close();
         if(webContent!=null)webContent.close();
         if(textEditors!=null)textEditors.close();
-        NotificationScheduler.detach(notificationDelivery);
+        if(guestWidgets!=null)guestWidgets.close();
+        if(isFinishing() && !isChangingConfigurations() && sceneStateStore!=null)sceneStateStore.discard();
         completeNotificationPermissions();
         for (android.net.nsd.NsdManager.RegistrationListener listener : networkServices.values()) {
             try { ((android.net.nsd.NsdManager)getSystemService(Context.NSD_SERVICE)).unregisterService(listener); } catch (RuntimeException ignored) {}
@@ -1187,7 +1520,6 @@ public final class HostActivity extends Activity {
         if (photos != null) photos.close();
         if (locations != null) { locations.close(); closeLocationSources(); }
         if (shares != null) shares.close();
-        if (helpshift != null) helpshift.close();
         super.onDestroy();
     }
 
@@ -1309,9 +1641,9 @@ public final class HostActivity extends Activity {
 
     @Override public void onResume() {
         super.onResume();
-        if (helpshift != null) helpshift.foreground(true);
         activityState = 0;
         for (BackgroundTask task : backgroundTasks.values()) {
+            task.deadline = 0;
             mainHandler.removeCallbacks(task.expiration);
             if (task.wakeLock.isHeld()) task.wakeLock.release();
         }
@@ -1320,7 +1652,6 @@ public final class HostActivity extends Activity {
     }
 
     @Override public void onPause() {
-        if (helpshift != null) helpshift.foreground(false);
         cancelGuestTouches();
         activityState = 1;
         updateGuestApplicationState();
@@ -1336,13 +1667,13 @@ public final class HostActivity extends Activity {
         super.onStop();
     }
 
-    private void scheduleOperation(long token, boolean mainQueue) {
+    private static void scheduleOperation(long token, boolean mainQueue) {
         Runnable action = () -> {
             String failure = runOperation(token);
-            if (failure != null) guestFailure(failure);
+            if (failure != null) reportProcessFailure(failure);
         };
-        if (mainQueue) new Handler(Looper.getMainLooper()).post(action);
-        else operationWorkers.execute(action);
+        if (mainQueue) processHandler.post(action);
+        else processWorkers.execute(action);
     }
 
     private byte[] digest(String algorithm, byte[] input) throws NoSuchAlgorithmException {
@@ -1541,11 +1872,9 @@ public final class HostActivity extends Activity {
         return bits;
     }
 
-    private double dateFromComponents(int year, int month, int day, int hour, int minute, int second, String timezone) {
-        GregorianCalendar calendar = new GregorianCalendar(TimeZone.getTimeZone(timezone), Locale.ROOT);
-        calendar.clear();
-        calendar.set(year, month - 1, day, hour, minute, second);
-        return calendar.getTimeInMillis() / 1000.0;
+    private long[] calendarOperation(int action,long units,long options,long[] components,double start,double end,
+            String identifier,String timezone,int offset,String locale,int first,int minimum) {
+        return CalendarBridge.perform(action,units,options,components,start,end,identifier,timezone,offset,locale,first,minimum);
     }
 
     private String transformText(String value, int mode) {
@@ -1636,6 +1965,103 @@ public final class HostActivity extends Activity {
         } catch (java.security.cert.CertificateException invalid) {
             return null;
         }
+    }
+
+    private boolean validateBasicTrust(X509Certificate[] chain, X509Certificate[] anchors, boolean anchorsOnly) {
+        if (chain == null || chain.length == 0) return false;
+        try {
+            Set<TrustAnchor> roots = new HashSet<>();
+            if (anchors != null) for (X509Certificate anchor : anchors) roots.add(new TrustAnchor(anchor, null));
+            if (!anchorsOnly) {
+                TrustManagerFactory factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+                factory.init((KeyStore) null);
+                for (TrustManager manager : factory.getTrustManagers()) if (manager instanceof X509TrustManager)
+                    for (X509Certificate anchor : ((X509TrustManager) manager).getAcceptedIssuers()) roots.add(new TrustAnchor(anchor, null));
+            }
+            if (roots.isEmpty()) return false;
+            chain[0].checkValidity();
+            for (TrustAnchor root : roots) if (chain[0].equals(root.getTrustedCert())) return true;
+            java.security.cert.X509CertSelector leaf = new java.security.cert.X509CertSelector();
+            leaf.setCertificate(chain[0]);
+            java.security.cert.PKIXBuilderParameters parameters = new java.security.cert.PKIXBuilderParameters(roots, leaf);
+            parameters.setRevocationEnabled(false);
+            parameters.setMaxPathLength(-1);
+            parameters.addCertStore(java.security.cert.CertStore.getInstance("Collection",
+                new java.security.cert.CollectionCertStoreParameters(Arrays.asList(chain))));
+            java.security.cert.CertPathBuilder.getInstance("PKIX").build(parameters);
+            return true;
+        } catch (java.security.GeneralSecurityException rejected) {
+            return false;
+        }
+    }
+
+    private static byte[] sslAddress(String value) {
+        if (value == null) return null;
+        if (value.startsWith("[") && value.endsWith("]")) value = value.substring(1, value.length() - 1);
+        if (value.indexOf(':') >= 0) {
+            if (!value.matches("[0-9a-fA-F:.]+")) return null;
+            try { return java.net.InetAddress.getByName(value).getAddress(); }
+            catch (java.net.UnknownHostException invalid) { return null; }
+        }
+        String[] parts = value.split("\\.", -1);
+        if (parts.length != 4) return null;
+        byte[] bytes = new byte[4];
+        for (int i = 0; i < parts.length; i++) {
+            if (!parts[i].matches("0|[1-9][0-9]{0,2}")) return null;
+            int part = Integer.parseInt(parts[i]);
+            if (part > 255) return null;
+            bytes[i] = (byte) part;
+        }
+        return bytes;
+    }
+    private static String sslDnsName(String value) {
+        if (value == null || value.isEmpty()) return null;
+        if (value.endsWith(".")) value = value.substring(0, value.length() - 1);
+        try {
+            String ascii = java.net.IDN.toASCII(value, java.net.IDN.USE_STD3_ASCII_RULES).toLowerCase(Locale.ROOT);
+            return ascii.isEmpty() || ascii.length() > 253 ? null : ascii;
+        } catch (IllegalArgumentException invalid) { return null; }
+    }
+    private static boolean sslDnsMatches(String hostname, String certificateName) {
+        String host = sslDnsName(hostname);
+        if (host == null || certificateName == null) return false;
+        if (!certificateName.startsWith("*.")) return host.equals(sslDnsName(certificateName));
+        String suffix = sslDnsName(certificateName.substring(2));
+        if (suffix == null || suffix.indexOf('.') < 0) return false;
+        int separator = host.indexOf('.');
+        return separator > 0 && host.substring(separator + 1).equals(suffix);
+    }
+    private static boolean sslHostnameMatches(String hostname, X509Certificate certificate) throws java.security.cert.CertificateParsingException {
+        byte[] address = sslAddress(hostname);
+        boolean numeric = address != null || hostname.indexOf(':') >= 0 || hostname.matches("[0-9.]+") || hostname.startsWith("[");
+        boolean dnsNames = false;
+        java.util.Collection<java.util.List<?>> names = certificate.getSubjectAlternativeNames();
+        if (names != null) for (java.util.List<?> name : names) {
+            if (name.size() < 2 || !(name.get(0) instanceof Integer)) continue;
+            int type = (Integer) name.get(0);
+            if (type == 7 && numeric && address != null) {
+                byte[] candidate = name.get(1) instanceof byte[] ? (byte[]) name.get(1) : name.get(1) instanceof String ? sslAddress((String) name.get(1)) : null;
+                if (candidate != null && Arrays.equals(address, candidate)) return true;
+            } else if (type == 2) {
+                dnsNames = true;
+                if (!numeric && name.get(1) instanceof String && sslDnsMatches(hostname, (String) name.get(1))) return true;
+            }
+        }
+        // Use the common name only when DNS SAN is absent.
+        return !numeric && !dnsNames && sslDnsMatches(hostname, new android.net.http.SslCertificate(certificate).getIssuedTo().getCName());
+    }
+    private boolean validateSslPolicy(X509Certificate[] chain, String hostname, boolean server) {
+        if (chain == null || chain.length == 0) return false;
+        try {
+            String purpose = server ? "1.3.6.1.5.5.7.3.1" : "1.3.6.1.5.5.7.3.2";
+            for (X509Certificate certificate : chain) {
+                java.util.List<String> usages = certificate.getExtendedKeyUsage();
+                if (usages != null && !usages.contains(purpose) && !usages.contains("2.5.29.37.0")) return false;
+            }
+            boolean[] keyUsage = chain[0].getKeyUsage();
+            if (keyUsage != null && !(keyUsage.length > 0 && keyUsage[0]) && !(server && keyUsage.length > 2 && keyUsage[2]) && !(keyUsage.length > 4 && keyUsage[4])) return false;
+            return hostname == null || sslHostnameMatches(hostname, chain[0]);
+        } catch (java.security.cert.CertificateParsingException | IllegalArgumentException rejected) { return false; }
     }
 
     private boolean validateTrust(X509Certificate[] chain, X509Certificate[] anchors, boolean anchorsOnly) {
@@ -1816,11 +2242,20 @@ public final class HostActivity extends Activity {
         return (directory != null ? directory : getFilesDir()).getAbsolutePath();
     }
 
+    private Object createVideoWriter(String path,int width,int height,int bitrate,int frameRate,boolean quickTime) {
+        return new VideoWriter(path,width,height,bitrate,frameRate,quickTime);
+    }
+    private Object[] videoThumbnail(String path,long timeUs,boolean transform) { return VideoWriter.thumbnail(path,timeUs,transform); }
+
     @Override public void onCreate(Bundle state) {
         CrashLog.initialize(this);
         super.onCreate(state);
+        sceneIdentifier=state==null ? null : state.getString(SCENE_ID);
+        if(sceneIdentifier==null && this instanceof SceneDocument && getIntent().getData()!=null)
+            sceneIdentifier=getIntent().getData().getLastPathSegment();
+        if(sceneIdentifier==null)sceneIdentifier=java.util.UUID.randomUUID().toString();
         cleanRuntimeCaches();
-        NotificationScheduler.attach(notificationDelivery);
+        sceneStateStore=new SceneStateStore(this,sceneIdentifier);
         receiveNotificationIntent(getIntent());
         photos = new PhotoLibrary(this, mainHandler, operationWorkers, (token, code, description) -> {
             String failure = completePhotoWrite(token, code, description);
@@ -1844,7 +2279,9 @@ public final class HostActivity extends Activity {
         guestKeyboard = new KeyboardState(content, () -> guestKeyboardReady && !startupFailed,
                 this::updateGuestKeyboard, this::guestFailure);
         android.view.SurfaceView surface = new android.view.SurfaceView(this);
-        surface.setKeepScreenOn(true);
+        renderSurface=surface;
+        guestScreenRequested=BuildProfile.KEEP_SCREEN_ON;
+        applyGuestScreenPolicy();
         surface.setOnTouchListener((view, event) -> guestTouch(event));
         content.addView(surface, new android.widget.FrameLayout.LayoutParams(-1, -1));
 
@@ -1860,22 +2297,26 @@ public final class HostActivity extends Activity {
             @Override public void surfaceChanged(android.view.SurfaceHolder holder, int format, int width, int height) {
                 frameScheduler.surface(holder.getSurface());
                 if (!libraryLoaded) return;
-                setRenderSurface(holder.getSurface(), width, height);
+                setRenderSurface(hostId,holder.getSurface(), width, height);
+                String resizeError=resizeSceneHost(hostId,width,height,getResources().getDisplayMetrics().density);
+                if(resizeError!=null){guestFailure(resizeError);return;}
                 if (!guestStarted) {
                     guestStarted = true;
                     status.post(() -> {
+                        if(isDestroyed() || isFinishing())return;
                         guestLoaded = true;
                         updateSystemSnapshot();
-                        String error = startGuest(getFilesDir().getAbsolutePath());
+                        String error = startGuest(hostId,getFilesDir().getAbsolutePath());
+                        if(error==null)error=connectSceneHost(hostId);
                         if (error != null) guestFailure(error);
-                        else { guestKeyboardReady = true; guestKeyboard.refresh(); receiveNotificationIntent(getIntent()); }
+                        else { pendingSceneState=null; guestKeyboardReady = true; guestKeyboard.refresh(); receiveNotificationIntent(getIntent()); }
                     });
                 }
             }
             @Override public void surfaceDestroyed(android.view.SurfaceHolder holder) {
                 frameScheduler.surface(null);
                 cancelGuestTouches();
-                if (libraryLoaded) setRenderSurface(null, 0, 0);
+                if (libraryLoaded) setRenderSurface(hostId,null, 0, 0);
             }
         });
         setContentView(content);
@@ -1884,7 +2325,9 @@ public final class HostActivity extends Activity {
             updateGuestStatusBarSnapshot(insets);
             return view.onApplyWindowInsets(insets);
         });
-        if (Build.VERSION.SDK_INT >= 30) {
+        if (!BuildProfile.IMMERSIVE) {
+            guestStatusBarHidden(BuildProfile.STATUS_BAR_HIDDEN);
+        } else if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
             content.post(() -> {
                 android.view.WindowInsetsController insets = getWindow().getDecorView().getWindowInsetsController();
@@ -1903,6 +2346,15 @@ public final class HostActivity extends Activity {
             System.loadLibrary("i2a");
             CrashLog.attach(HostActivity::configureCrashLog);
             libraryLoaded = true;
+            android.view.Display display=getWindowManager().getDefaultDisplay();
+            String bindFailure=bindSceneHost(hostId,sceneIdentifier,activityState,
+                (display.getFlags() & android.view.Display.FLAG_PRESENTATION)!=0);
+            if(bindFailure!=null){guestFailure(bindFailure);return;}
+            sceneBound=true;sceneHosts.put(hostId,this);
+            if(state!=null){
+                pendingSceneState=state.getBoolean("i2a.sceneStateFile") ? sceneStateStore.read() : state.getByteArray("i2a.sceneState");
+                if(pendingSceneState!=null)restoreSceneState(hostId,pendingSceneState);
+            }
             openGuestAccessibility();
             // DEVELOPMENT_BEGIN
             configureBusinessDiagnostics(getIntent());

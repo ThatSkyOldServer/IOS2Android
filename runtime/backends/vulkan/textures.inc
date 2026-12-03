@@ -160,6 +160,7 @@ static Word metal_texture_new(Word device,const char *selector,struct MetalDescr
     if ((texture->usage&2) || (!texture->usage && texture->samples==1 && (features&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))) usage|=VK_IMAGE_USAGE_STORAGE_BIT;
     if ((texture->usage&4) || (!texture->usage && (features&(VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT|VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))))
         usage|=texture->format.aspects==VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (vulkan.framebuffer_fetch && (usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) usage|=VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     if (texture->usage&16) flags|=VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     VkImageFormatProperties limits;
     PFN_vkGetPhysicalDeviceImageFormatProperties get_limits=(PFN_vkGetPhysicalDeviceImageFormatProperties)vulkan.get_instance_proc(vulkan.instance,"vkGetPhysicalDeviceImageFormatProperties");
@@ -298,6 +299,7 @@ static void metal_texture_replace(struct MetalTexture *texture,const char *selec
             .imageOffset={(int32_t)region.x,(int32_t)region.y,(int32_t)region.z},.imageExtent={(uint32_t)region.width,(uint32_t)region.height,(uint32_t)region.depth}},
         .final_layout=(texture->native_usage&VK_IMAGE_USAGE_SAMPLED_BIT) ?
             (format.aspects==VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) : VK_IMAGE_LAYOUT_GENERAL};
+    metal_submission_boundary();
     pthread_mutex_lock(&texture->mutex);
     result=metal_upload_record(metal_record_texture_upload,&upload,slot,(Word)texture);
     if (result==VK_SUCCESS) {
@@ -311,9 +313,7 @@ static void metal_texture_replace(struct MetalTexture *texture,const char *selec
 static void metal_texture_replace_2d(struct MetalTexture *texture,const char *selector,struct MetalRegion region,Word mip,const void *bytes,Word stride) {
     metal_texture_replace(texture,selector,region,mip,0,bytes,stride,0);
 }
-/* Synchronous Metal getBytes, only when the guest asks for CPU pixels. One
- * lazily-created transfer pool/fence and a bounded reusable read buffer; no
- * frame hook, queue-idle wait, staging-upload changes or extra worker. */
+/* CPU readback uses a bounded transfer buffer, created on demand. */
 static struct {
     pthread_mutex_t mutex;
     VkCommandPool pool;
@@ -392,6 +392,7 @@ static void metal_texture_get_bytes(struct MetalTexture *texture,const char *sel
         if (pixels>SIZE_MAX/5) stop("Depth/stencil read too large",selector);
         depth_plane=pixels*4; total=depth_plane+pixels;
     }
+    metal_submission_boundary();
     pthread_mutex_lock(&metal_texture_reader.mutex);
     metal_object_retain((Word)texture);
     pthread_mutex_lock(&texture->mutex);

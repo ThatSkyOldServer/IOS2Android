@@ -73,8 +73,7 @@ static size_t metal_snapshot_trim(void) {
     return bytes;
 }
 static int metal_descriptor_pool_matches(const struct MetalDescriptorPoolChunk *chunk,const struct MetalPipeline *pipeline) {
-    /* Shader metadata is immutable and describes every binding and immutable
-     * sampler. Equal metadata and dynamic types yield compatible set layouts. */
+    /* Equal immutable metadata and dynamic types produce compatible descriptor layouts. */
     return chunk->vertex==pipeline->vertex->spec && chunk->fragment==(pipeline->fragment ? pipeline->fragment->spec : NULL) &&
         chunk->dynamic_uniform==pipeline->dynamic_uniform && chunk->dynamic_storage==pipeline->dynamic_storage;
 }
@@ -94,20 +93,18 @@ static struct MetalDescriptorPoolChunk *metal_descriptor_pool_acquire(const stru
     chunk->dynamic_uniform=pipeline->dynamic_uniform;chunk->dynamic_storage=pipeline->dynamic_storage;chunk->limit=64;
     const unsigned *counts=pipeline->descriptor_counts;
     const VkDescriptorType types[]={VK_DESCRIPTOR_TYPE_SAMPLER,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
-    VkDescriptorPoolSize sizes[7]; unsigned used=0;
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT};
+    VkDescriptorPoolSize sizes[8]; unsigned used=0;
     for (unsigned i=0;i<COUNT(types);++i) if (counts[i]) sizes[used++]=(VkDescriptorPoolSize){types[i],32*counts[i]};
     VkDescriptorPoolCreateInfo info={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,.maxSets=64,.poolSizeCount=used,.pPoolSizes=sizes};
     if (VKD(vkCreateDescriptorPool)(vulkan.device,&info,NULL,&chunk->pool)!=VK_SUCCESS) { free(chunk); return NULL; }
-    /* Cached sets can outlive their original pipeline. Keep their allocating
-     * layouts alive, including when a compatible pipeline borrows the pool. */
+    /* Descriptor sets retain their allocating layouts across pipeline destruction. */
     chunk->layouts=pipeline->descriptor_layouts;__atomic_add_fetch(&chunk->layouts->references,1,__ATOMIC_RELAXED);
     metal_memory_add(3,sizeof(*chunk));
     return chunk;
 }
 static void metal_descriptor_pool_return(struct MetalDescriptorPoolChunk *chunk) {
-    /* The command fence has passed. Reuse allocated sets and snapshot storage;
-     * rewrite active bindings before the next recording uses them. */
+    /* Reuse descriptor storage only after the command fence completes. */
     pthread_mutex_lock(&metal_descriptor_pool_cache_mutex);
     if (metal_descriptor_pool_cache_count>=128) {
         pthread_mutex_unlock(&metal_descriptor_pool_cache_mutex); VKD(vkDestroyDescriptorPool)(vulkan.device,chunk->pool,NULL);
@@ -124,7 +121,7 @@ static void metal_descriptor_pool_return(struct MetalDescriptorPoolChunk *chunk)
 struct MetalPassBundleKey {
     VkImageViewCreateInfo views[9]; VkAttachmentDescription descriptions[9]; VkAttachmentReference colors[8],depth;
     VkAttachmentStoreOp final_store[9],final_stencil_store[9];
-    uint32_t color_count,attachment_count,width,height; VkFormat depth_format;
+    uint32_t color_count,attachment_count,width,height,fetch_mask; VkFormat depth_format;
 };
 struct MetalPassBundle { struct MetalPassBundleKey key; VkImageView views[9]; VkRenderPass first_pass,load_pass,final_first_pass,final_load_pass; VkFramebuffer framebuffer; struct MetalPassBundle *next; };
 static pthread_mutex_t metal_pass_bundle_mutex=PTHREAD_MUTEX_INITIALIZER;
@@ -147,8 +144,7 @@ static void metal_pass_bundle_return(struct MetalPassBundle *entry) {
     pthread_mutex_unlock(&metal_pass_bundle_mutex);
 }
 static void metal_render_cache_invalidate(struct MetalTexture *texture) {
-    /* Free-list entries have passed their consumer fence. Retire views and
-     * framebuffers before the backing image itself is destroyed. */
+    /* Retire views and framebuffers before their backing images. */
     metal_resolve_cache_invalidate(texture);
     pthread_mutex_lock(&metal_pass_bundle_mutex);
     struct MetalPassBundle **slot=&metal_pass_bundles;
@@ -162,8 +158,7 @@ static void metal_render_cache_invalidate(struct MetalTexture *texture) {
 }
 enum MetalRenderDynamic { METAL_DYNAMIC_VIEWPORT=1, METAL_DYNAMIC_SCISSOR=2,
     METAL_DYNAMIC_BLEND=4, METAL_DYNAMIC_BIAS=8, METAL_DYNAMIC_ALL=15 };
-/* A full initial snapshot may be reused only for unmodified components within
- * this encoder. Dirty bounds are the union of the actual writable scissors. */
+/* Reuse initial snapshots only for unmodified components in this encoder. */
 struct MetalColorHistory { struct MetalTexture *source; unsigned required,dirty; VkRect2D bounds; };
 struct MetalRenderState {
     struct MetalColorHistory history;
@@ -173,11 +168,11 @@ struct MetalRenderState {
     struct MetalTexture *textures[2][128],*attachments[9];
     struct MetalSampler *samplers[2][16];
     VkImageView views[9]; VkRenderPass first_pass,load_pass; VkFramebuffer framebuffer;
-    VkImageViewCreateInfo view_descriptions[9]; struct MetalPassBundle *pass_bundle;
+    VkImageViewCreateInfo view_descriptions[9]; struct MetalPassBundle *pass_bundle,*retired_pass_bundles;
     VkAttachmentDescription descriptions[9]; VkAttachmentReference colors[8],depth;
     VkAttachmentStoreOp final_store[9],final_stencil_store[9];
     VkClearValue clear[9]; VkViewport viewport; VkRect2D scissor;
-    uint32_t color_count,attachment_count,width,height;
+    uint32_t color_count,attachment_count,width,height,fetch_mask;
     VkFormat color_formats[8],depth_format;
     VkSampleCountFlagBits samples;
     struct MetalRenderResolve *resolves;
@@ -217,9 +212,7 @@ struct MetalRenderEncoder {
     struct MetalLifetime lifetime;
 };
 static void metal_render_destroy(Word value) {metal_memory_sub(3,sizeof(struct MetalRenderEncoder));free((void *)value);}
-/* The ObjC identity can outlive endEncoding and completion. Only the large
- * recording state belongs to the GPU submission; recycle it after its fence
- * and completion handlers. Keep identity/device/label usable for the client. */
+/* Recycle recording state after GPU completion; keep the Metal object identity alive. */
 static pthread_mutex_t metal_render_state_mutex=PTHREAD_MUTEX_INITIALIZER;
 static struct MetalRenderState *metal_render_state_free;
 static unsigned metal_render_state_count;
@@ -252,15 +245,21 @@ static void metal_render_pass_bundle(struct MetalRenderEncoder *encoder) {
     memcpy(key.final_store,encoder->state->final_store,sizeof(key.final_store));memcpy(key.final_stencil_store,encoder->state->final_stencil_store,sizeof(key.final_stencil_store));
     memcpy(key.colors,encoder->state->colors,sizeof(key.colors)); key.depth=encoder->state->depth;
     key.color_count=encoder->state->color_count; key.attachment_count=encoder->state->attachment_count; key.width=encoder->state->width; key.height=encoder->state->height; key.depth_format=encoder->state->depth_format;
+    key.fetch_mask=encoder->state->fetch_mask;
     pthread_mutex_lock(&metal_pass_bundle_mutex); struct MetalPassBundle **slot=&metal_pass_bundles,*entry=NULL;
     while (*slot) { if (!memcmp(&(*slot)->key,&key,sizeof(key))) { entry=*slot; *slot=entry->next; --metal_pass_bundle_count; break; } slot=&(*slot)->next; }
     pthread_mutex_unlock(&metal_pass_bundle_mutex); unsigned reused=entry!=NULL;
     if (!entry) {
         entry=calloc(1,sizeof(*entry)); if (!entry) metal_render_stop("Allocation failed","Render pass bundle"); entry->key=key;
         for (unsigned i=0;i<key.attachment_count;++i) metal_render_result(VKD(vkCreateImageView)(vulkan.device,&key.views[i],NULL,&entry->views[i]),"vkCreateImageView attachment");
-        VkSubpassDescription subpass={.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,.colorAttachmentCount=key.color_count,.pColorAttachments=key.colors,.pDepthStencilAttachment=key.depth_format ? &key.depth : NULL};
+        VkAttachmentReference inputs[8];
+        for (unsigned i=0;i<key.color_count;++i) inputs[i]=(VkAttachmentReference){(key.fetch_mask&(1U<<i)) ? key.colors[i].attachment : VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_GENERAL};
+        VkSubpassDependency dependencies[2];unsigned dependency_count=metal_attachment_dependencies(key.fetch_mask,dependencies);
+        VkSubpassDescription subpass={.flags=key.fetch_mask && vulkan.raster_order_color ? VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT : 0,
+            .pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,.colorAttachmentCount=key.color_count,.pColorAttachments=key.colors,
+            .inputAttachmentCount=key.fetch_mask ? key.color_count : 0,.pInputAttachments=key.fetch_mask ? inputs : NULL,.pDepthStencilAttachment=key.depth_format ? &key.depth : NULL};
         VkRenderPassCreateInfo info={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,.attachmentCount=key.attachment_count,.pAttachments=key.descriptions,.subpassCount=1,.pSubpasses=&subpass,
-            .dependencyCount=1,.pDependencies=&metal_attachment_dependency};
+            .dependencyCount=dependency_count,.pDependencies=dependencies};
         metal_render_result(VKD(vkCreateRenderPass)(vulkan.device,&info,NULL,&entry->first_pass),"vkCreateRenderPass first");
         for (unsigned i=0;i<key.attachment_count;++i) { key.descriptions[i].loadOp=VK_ATTACHMENT_LOAD_OP_LOAD; if (encoder->state->attachments[i]->format.aspects&VK_IMAGE_ASPECT_STENCIL_BIT) key.descriptions[i].stencilLoadOp=VK_ATTACHMENT_LOAD_OP_LOAD; }
         metal_render_result(VKD(vkCreateRenderPass)(vulkan.device,&info,NULL,&entry->load_pass),"vkCreateRenderPass continuation");
@@ -290,8 +289,7 @@ static void metal_render_pass_bundle(struct MetalRenderEncoder *encoder) {
 }
 #include "render_pass.inc"
 static void metal_render_transition_stages(struct MetalRenderEncoder *encoder,struct MetalTexture *texture,VkImageLayout layout,VkAccessFlags access,VkPipelineStageFlags stages) {
-    /* GENERAL can be shared by sampled and storage bindings. Only the
-     * read-only layout tracks visibility separately for each reader stage. */
+    /* Read-only layouts track visibility separately for each reader stage. */
     if (layout==VK_IMAGE_LAYOUT_GENERAL) stages=metal_image_stages(layout);
     struct MetalCommandTexture *use=metal_command_texture(encoder->command,texture);
     if (!use->layout_used) {
@@ -304,13 +302,10 @@ static void metal_render_transition_stages(struct MetalRenderEncoder *encoder,st
 #endif
         return;
     }
-    /* Attachment-to-attachment hazards use the render-pass dependency. A
-     * repeated resolve/copy destination still needs transfer write ordering. */
+    /* Repeated resolve/copy destinations still need transfer-write ordering. */
     unsigned additional_reader=use->layout==layout && layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && (stages&~use->read_stages);
     if (use->layout==layout && layout!=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && !additional_reader) return;
-    /* Submission records the prologue after recording the main buffer. Readers of
-     * the initial, unmodified contents can share that first dependency. A later
-     * read following a write or layout change still needs the inline barrier. */
+    /* Initial reads may share the prologue barrier; reads after writes need an inline barrier. */
     if (additional_reader && !use->layout_changed && use->initial==layout && use->initial_access==VK_ACCESS_SHADER_READ_BIT) {
         use->initial_stages|=stages;use->read_stages|=stages;
         return;
@@ -330,10 +325,13 @@ static void metal_render_transition(struct MetalRenderEncoder *encoder,struct Me
 }
 static void metal_render_begin(struct MetalRenderEncoder *encoder) {
     if (encoder->state->begun) return;
+    if (!encoder->state->pass_bundle) metal_render_pass_bundle(encoder);
     for (unsigned i=0;i<encoder->state->attachment_count;++i) {
         struct MetalTexture *texture=encoder->state->attachments[i];
-        VkImageLayout layout=texture->format.aspects==VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        metal_render_transition(encoder,texture,layout,texture->format.aspects==VK_IMAGE_ASPECT_COLOR_BIT ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        VkImageLayout layout=encoder->state->descriptions[i].initialLayout;
+        VkAccessFlags access=texture->format.aspects==VK_IMAGE_ASPECT_COLOR_BIT ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        if (layout==VK_IMAGE_LAYOUT_GENERAL) access|=VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+        metal_render_transition(encoder,texture,layout,access);
     }
     VkRenderPassBeginInfo begin={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,.renderPass=encoder->state->started ? encoder->state->load_pass : encoder->state->first_pass,
         .framebuffer=encoder->state->framebuffer,.renderArea={{0,0},{encoder->state->width,encoder->state->height}},.clearValueCount=encoder->state->attachment_count,.pClearValues=encoder->state->clear};
@@ -444,8 +442,7 @@ static Word metal_render_encoder(struct MetalCommand *command,const char *select
         if (stencil_texture) metal_render_resolve_attachment(encoder,stencil,index,VK_IMAGE_ASPECT_STENCIL_BIT);
     }
     if (!encoder->state->attachment_count) { encoder->state->width=encoder->state->height=1; }
-    /* Resolves run after this pass and need the multisample source. Readback
-     * likewise needs stored pixels. Internal splits always preserve both aspects. */
+    /* Preserve MSAA and readback contents across internal pass splits. */
     for (unsigned i=0;i<encoder->state->attachment_count;++i) {
         unsigned preserve=metal_diagnostic_readback;
         for (struct MetalRenderResolve *resolve=encoder->state->resolves;resolve;resolve=resolve->next)
@@ -466,8 +463,7 @@ static void metal_render_end(struct MetalRenderEncoder *encoder,const char *sele
     metal_render_begin(encoder); metal_render_finish_pass(encoder,!metal_diagnostic_readback);
     metal_render_resolve(encoder);
     metal_diagnostic_capture(encoder);
-    /* Attachment dependencies belong to their image transitions and the next
-     * render pass. Shader storage writes also need visibility to buffer users. */
+    /* Shader storage writes require visibility to subsequent buffer users. */
     if (encoder->state->pending_storage) metal_render_storage_barrier(encoder);
     metal_render_unlock(encoder->command); encoder->ended=1; encoder->command->active_encoder=0; ++encoder->command->recorded_operations;
     metal_object_release((Word)encoder->command);
@@ -478,6 +474,21 @@ static void metal_render_pipeline(struct MetalRenderEncoder *encoder,const char 
     if (pipeline->color_count!=encoder->state->color_count || pipeline->depth_format!=encoder->state->depth_format || pipeline->samples!=encoder->state->samples ||
         memcmp(pipeline->colors,encoder->state->color_formats,sizeof(pipeline->colors))) metal_render_stop("Render pipeline and attachments are incompatible",selector);
     if (encoder->state->pipeline!=pipeline) metal_command_use(encoder->command,(Word)pipeline);
+#if I2A_SHADER_FRAMEBUFFER_FETCH
+    if (!encoder->state->pass_bundle || encoder->state->fetch_mask!=pipeline->fetch_mask) {
+        metal_render_lock(encoder->command);metal_render_close_pass(encoder);
+        struct MetalPassBundle *previous=encoder->state->pass_bundle;
+        if (previous) { previous->next=encoder->state->retired_pass_bundles;encoder->state->retired_pass_bundles=previous; }
+        encoder->state->fetch_mask=pipeline->fetch_mask;
+        for (unsigned i=0;i<encoder->state->color_count;++i) {
+            VkImageLayout layout=(pipeline->fetch_mask&(1U<<i)) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            encoder->state->colors[i].layout=layout;
+            unsigned attachment=encoder->state->colors[i].attachment;
+            if (attachment!=VK_ATTACHMENT_UNUSED) encoder->state->descriptions[attachment].initialLayout=encoder->state->descriptions[attachment].finalLayout=layout;
+        }
+        metal_render_pass_bundle(encoder);metal_render_unlock(encoder->command);
+    }
+#endif
     encoder->state->pipeline=pipeline;
 }
 static void metal_render_state(struct MetalRenderEncoder *encoder,const char *selector,Word value) {
@@ -520,8 +531,7 @@ static int metal_render_feedback(struct MetalRenderEncoder *encoder,struct Metal
 static int metal_color_history_eligible(const struct MetalRenderState *state,const struct MetalTexture *source) {
     if (state->color_count!=1 || state->colors[0].attachment==VK_ATTACHMENT_UNUSED ||
         source!=state->attachments[state->colors[0].attachment]) return 0;
-    /* No undefined initial data, subresource aliasing, resolve or block alignment
-     * assumptions. Everything outside this simple case takes the full path. */
+    /* Fast copies require initialized, nonaliasing, aligned subresources. */
     return source->type==2 && source->samples==1 && source->layers==1 && source->depth==1 && source->mips==1 &&
         source->format.aspects==VK_IMAGE_ASPECT_COLOR_BIT && source->format.width==1 && source->format.height==1 &&
         source->width==state->width && source->height==state->height &&
@@ -532,8 +542,7 @@ static void metal_color_history_written(struct MetalRenderState *state,int nonem
     if (!history->source || !nonempty || !state->pipeline->rasterization) return;
     unsigned mask=state->pipeline->blend[0].colorWriteMask;
     if (!mask) return;
-    /* Vulkan scissors here are nonnegative and their sums fit INT32_MAX (setter).
-     * Unlike the viewport, the scissor also bounds wide lines and point sprites. */
+    /* Scissors also bound wide lines and point sprites. */
     VkRect2D r=state->scissor;
     uint32_t x=r.offset.x,y=r.offset.y,right=x+r.extent.width,bottom=y+r.extent.height;
     if (right>state->width) right=state->width;
@@ -559,8 +568,7 @@ static void metal_render_prepare_snapshots(struct MetalRenderEncoder *encoder) {
             struct MetalTexture *source=encoder->state->textures[stage_index][binding->metal_index];
             if (!source || !metal_render_feedback(encoder,source)) continue;
             if (!history->source && metal_color_history_eligible(encoder->state,source)) history->source=source;
-            /* Union both stages and every binding of the same source before the
-             * first descriptor can decide to reuse a partially stale snapshot. */
+            /* Combine all read masks before deciding whether a snapshot can be reused. */
             if (history->source==source) required|=source->sampled_identity && binding->sampled_components ? binding->sampled_components : 15U;
             struct MetalRenderSnapshot *snapshot=encoder->command->snapshots;
             while (snapshot && snapshot->source!=source) snapshot=snapshot->next;
@@ -600,13 +608,11 @@ static struct MetalTexture *metal_render_snapshot(struct MetalRenderEncoder *enc
     struct MetalColorHistory *history=&encoder->state->history;
     int tracked=history->source==source && history->required && !encoder->state->pipeline->compute_fallback;
     if (incremental && tracked && !(history->dirty&history->required)) {
-        /* Other components may still be stale. Keep their dirty bounds for a
-         * later draw with a different read mask, even if this draw can reuse. */
+        /* Retain dirty bounds for components not read by this draw. */
         snapshot->generation=encoder->state->draws;
         return snapshot->texture;
     }
-    /* Capture history before the first attachment load can discard it.
-     * Explicit clears still define the sampled attachment's initial contents. */
+    /* Capture history before attachment loads or clears discard it. */
     metal_render_close_pass(encoder);
     metal_render_transition(encoder,source,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_TRANSFER_READ_BIT);
     metal_render_transition(encoder,snapshot->texture,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -615,9 +621,7 @@ static struct MetalTexture *metal_render_snapshot(struct MetalRenderEncoder *enc
         uint32_t width=(uint32_t)(source->width>>level),height=(uint32_t)(source->height>>level),depth=(uint32_t)(source->depth>>level);
         if (!width) width=1; if (!height) height=1; if (!depth) depth=1;
         for (unsigned aspect=1;aspect<=VK_IMAGE_ASPECT_STENCIL_BIT;aspect<<=1) if (source->format.aspects&aspect) {
-            /* After the first complete snapshot, only this encoder's attachment
-             * subresources can change. Before its first draw, a clear replaces
-             * that subresource entirely; copying the old bytes serves no use. */
+            /* A clear replaces the entire attachment subresource before its first draw. */
             uint32_t first=UINT32_MAX;
             for (uint32_t layer=0;layer<=(uint32_t)source->layers;++layer) {
                 unsigned attachment=0,cleared=0;
@@ -670,9 +674,7 @@ static struct MetalTexture *metal_render_snapshot(struct MetalRenderEncoder *enc
                 VKD(vkCmdClearDepthStencilImage)(encoder->command->command,snapshot->texture->image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&encoder->state->clear[i].depthStencil,1,&range);
         }
     }
-    /* The descriptor consumer transitions the copied image from TRANSFER_DST
-     * directly to its required layout and shader stage before binding it. */
-    if (history->source==source) history->dirty=0;
+        if (history->source==source) history->dirty=0;
     snapshot->encoder=encoder;snapshot->generation=encoder->state->draws;++encoder->command->recorded_operations;
     return snapshot->texture;
 }
@@ -700,13 +702,18 @@ static void metal_render_descriptors(struct MetalRenderEncoder *encoder) {
                 if (binding->metal_index>=31) metal_render_stop("Invalid shader buffer index",function->spec->name);
                 struct MetalBoundBuffer *use=&encoder->state->buffers[stage_index][binding->metal_index];
                 VkDeviceSize alignment=binding->type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ? vulkan.properties.limits.minUniformBufferOffsetAlignment : vulkan.properties.limits.minStorageBufferOffsetAlignment;
-                if (!use->buffer || use->offset>use->buffer->length || !binding->size || binding->metal_size>use->buffer->length-use->offset ||
-                    binding->size>use->buffer->native_length-use->offset || use->offset%alignment) {
+                /* Runtime-array-only blocks bind the remaining buffer range despite a zero fixed size. */
+                VkDeviceSize range=binding->size;
+                if(!range && binding->type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && use->buffer && use->offset<use->buffer->length)
+                    range=use->buffer->length-use->offset;
+                VkDeviceSize maximum=binding->type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ? vulkan.properties.limits.maxUniformBufferRange : vulkan.properties.limits.maxStorageBufferRange;
+                if (!use->buffer || use->offset>use->buffer->length || use->offset>use->buffer->native_length || !range || binding->metal_size>use->buffer->length-use->offset ||
+                    range>use->buffer->native_length-use->offset || range>maximum || use->offset%alignment) {
                     char detail[240]; snprintf(detail,sizeof(detail),"%s buffer=%u offset=%llu metalSize=%u vkRange=%u length=%zu nativeLength=%zu alignment=%llu",function->spec->name,binding->metal_index,
                         (unsigned long long)use->offset,binding->metal_size,binding->size,use->buffer ? use->buffer->length : 0,use->buffer ? use->buffer->native_length : 0,
                         (unsigned long long)alignment); metal_render_stop("Missing, undersized or unaligned shader buffer",detail);
                 }
-                *buffer_info=(VkDescriptorBufferInfo){use->buffer->buffer,use->offset,binding->size}; write.pBufferInfo=buffer_info;
+                *buffer_info=(VkDescriptorBufferInfo){use->buffer->buffer,use->offset,range}; write.pBufferInfo=buffer_info;
                 unsigned slot=pipeline->dynamic_slots[stage_index][i];
                 if (slot && use->offset<=UINT32_MAX) {
                     dynamic_offsets[slot-1]=(uint32_t)use->offset; buffer_info->offset=0;
@@ -732,6 +739,12 @@ static void metal_render_descriptors(struct MetalRenderEncoder *encoder) {
                     stage_index ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
                 metal_render_transition_stages(encoder,texture,layout,VK_ACCESS_SHADER_READ_BIT|(storage ? VK_ACCESS_SHADER_WRITE_BIT : 0),stages);
                 *image_info=(VkDescriptorImageInfo){VK_NULL_HANDLE,storage ? texture->storage_view : texture->sampled_view,layout}; write.pImageInfo=image_info;
+            } else if (binding->type==VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                if (!stage_index || binding->metal_index>=encoder->state->color_count) metal_render_stop("Invalid framebuffer input index",function->spec->name);
+                unsigned attachment=encoder->state->colors[binding->metal_index].attachment;
+                if (attachment==VK_ATTACHMENT_UNUSED || !(encoder->state->attachments[attachment]->native_usage&VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
+                    metal_render_stop("Missing framebuffer input attachment",function->spec->name);
+                *image_info=(VkDescriptorImageInfo){VK_NULL_HANDLE,encoder->state->views[attachment],VK_IMAGE_LAYOUT_GENERAL};write.pImageInfo=image_info;
             } else if (binding->type==VK_DESCRIPTOR_TYPE_SAMPLER) {
                 struct MetalSampler *sampler=binding->metal_index<16 ? encoder->state->samplers[stage_index][binding->metal_index] : NULL;
                 if (!sampler) metal_render_stop("Missing active shader sampler",function->spec->name);
@@ -743,9 +756,7 @@ static void metal_render_descriptors(struct MetalRenderEncoder *encoder) {
             stages[write_count]=stage_index; writes[write_count++]=write;
         }
     }
-    /* Descriptor snapshots are immutable until this command's fence completes.
-     * Binding offsets travel with the draw; textures still perform their normal
-     * transitions and feedback copies even when their descriptor set is reused. */
+    /* Descriptors remain immutable until completion; image transitions still occur on reuse. */
     uint64_t hash=(uint64_t)(uintptr_t)pipeline;
     for (unsigned i=0;i<write_count;++i) {
         hash=(hash^values[i].resource)*UINT64_C(1099511628211);
@@ -832,8 +843,7 @@ static void metal_render_prepare_draw(struct MetalRenderEncoder *encoder,Word pr
     uint64_t diagnostic_pipeline=metal_diagnostic_time();
     if (encoder->state->pending_storage) metal_render_storage_barrier(encoder);
     else if ((encoder->state->pipeline->vertex->requirements|(encoder->state->pipeline->fragment ? encoder->state->pipeline->fragment->requirements : 0))&METAL_SHADER_STORAGE_WRITES) {
-        /* A buffer read in an earlier pass must finish before this shader can
-         * overwrite it. Image layout tracking alone cannot order buffer WAR. */
+        /* Order earlier buffer reads before shader writes, independently of image layouts. */
         metal_render_close_pass(encoder);
         VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,
             .dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT};
@@ -886,11 +896,55 @@ static void metal_render_storage_written(struct MetalRenderEncoder *encoder) {
     struct MetalPipeline *pipeline=encoder->state->pipeline;
     encoder->state->pending_storage=((pipeline->vertex->requirements|(pipeline->fragment ? pipeline->fragment->requirements : 0))&METAL_SHADER_STORAGE_WRITES)!=0;
 }
-static void metal_render_draw(struct MetalRenderEncoder *encoder,const char *selector,Word primitive,size_t start,size_t count) {
-    metal_render_check(encoder,selector); if (start>UINT32_MAX || count>UINT32_MAX) metal_render_stop("Vertex draw range exceeds Vulkan limits",selector);
+#if I2A_SHADER_FRAMEBUFFER_FETCH
+#if I2A_DEVELOPMENT
+static void metal_diagnostic_fetch(const char *,uint64_t,uint64_t);
+#endif
+static void metal_render_fetch_draw(struct MetalRenderEncoder *encoder,Word primitive,uint32_t first,uint32_t count,uint32_t instances,unsigned indexed) {
+    struct MetalRenderState *state=encoder->state;
+    if(state->key.polygon!=VK_POLYGON_MODE_FILL)metal_render_stop("Framebuffer fetch decomposition requires filled primitives","draw");
+    if(primitive==4 && (state->pipeline->fragment->split_safe&2))metal_render_stop("Framebuffer fetch triangle strip requires flat-input lowering","draw");
+    unsigned width=primitive==0 ? 1 : primitive<3 ? 2 : 3;
+    unsigned step=primitive==2 || primitive==4 ? 1 : width;
+    VkPipeline normal=state->bound_pipeline,odd=normal;
+    if(primitive==4 && count>3){
+        struct MetalPipelineKey key=state->key;
+        key.front=key.front==VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        metal_render_result(metal_pipeline_variant(state->pipeline,&key,&odd),"Framebuffer fetch strip winding");
+    }
+    VkSubpassDependency dependencies[2];metal_attachment_dependencies(1,dependencies);
+    VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=dependencies[1].srcAccessMask,.dstAccessMask=dependencies[1].dstAccessMask};
+    PFN_vkCmdPipelineBarrier pipeline_barrier=VKD(vkCmdPipelineBarrier);
+    PFN_vkCmdDrawIndexed draw_indexed=indexed ? VKD(vkCmdDrawIndexed) : NULL;
+    PFN_vkCmdDraw draw=indexed ? NULL : VKD(vkCmdDraw);
+    PFN_vkCmdBindPipeline bind_pipeline=primitive==4 ? VKD(vkCmdBindPipeline) : NULL;
+#if I2A_DEVELOPMENT
+    uint64_t diagnostic_start=metal_diagnostic_time();
+#endif
+    /* Make attachment writes visible between primitives that read earlier results. */
+    for(uint32_t instance=0;instance<instances;++instance)for(uint64_t offset=0;offset+width<=count;offset+=step){
+        VkPipeline pipeline=primitive==4 && (offset&1) ? odd : normal;
+        if(state->bound_pipeline!=pipeline){bind_pipeline(state->render_command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);state->bound_pipeline=pipeline;}
+        pipeline_barrier(state->render_command,dependencies[1].srcStageMask,dependencies[1].dstStageMask,VK_DEPENDENCY_BY_REGION_BIT,1,&barrier,0,NULL,0,NULL);
+        if(indexed)draw_indexed(state->render_command,width,1,(uint32_t)offset,0,instance);
+        else draw(state->render_command,width,1,first+(uint32_t)offset,instance);
+    }
+#if I2A_DEVELOPMENT
+    if (diagnostic_start) {
+        uint64_t draws=count<width ? 0 : (uint64_t)instances*(1+(count-width)/step);
+        uint64_t end=metal_diagnostic_time();
+        encoder->command->diagnostic_ordered_draws+=draws;
+        if (end>=diagnostic_start) metal_diagnostic_fetch(state->pipeline->fragment->spec->name,draws,end-diagnostic_start);
+    }
+#endif
+    LOG_LIMITED(8,"Vulkan ordered attachment fallback: %s count=%u instances=%u primitive=%lu",state->pipeline->fragment->spec->name,count,instances,primitive);
+}
+#endif
+static void metal_render_draw_instances(struct MetalRenderEncoder *encoder,const char *selector,Word primitive,size_t start,size_t count,size_t instances) {
+    metal_render_check(encoder,selector); if (start>UINT32_MAX || count>UINT32_MAX || instances>UINT32_MAX) metal_render_stop("Vertex draw range exceeds Vulkan limits",selector);
     if (!encoder->state->pipeline) metal_render_stop("Missing render pipeline",selector);
     if (encoder->state->pipeline->compute_fallback) {
-        if (start || count!=1 || primitive!=0) metal_render_stop("Unexpected compute substitution range",selector);
+        if (start || count!=1 || instances!=1 || primitive!=0) metal_render_stop("Unexpected compute substitution range",selector);
         metal_render_lock(encoder->command); metal_render_close_pass(encoder);
         metal_render_descriptors(encoder);
         VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,
@@ -907,11 +961,21 @@ static void metal_render_draw(struct MetalRenderEncoder *encoder,const char *sel
     }
     metal_render_prepare_snapshots(encoder);
     metal_render_lock(encoder->command);
-    metal_render_prepare_draw(encoder,primitive); VKD(vkCmdDraw)(encoder->state->render_command,(uint32_t)count,1,(uint32_t)start,0);
-    metal_color_history_written(encoder->state,count!=0);
+    metal_render_prepare_draw(encoder,primitive);
+#if I2A_SHADER_FRAMEBUFFER_FETCH
+    if(encoder->state->pipeline->fetch_mask && !vulkan.raster_order_color){
+        if(start>UINT32_MAX-count)metal_render_stop("Framebuffer fetch vertex range exceeds Vulkan limits",selector);
+        metal_render_fetch_draw(encoder,primitive,(uint32_t)start,(uint32_t)count,(uint32_t)instances,0);
+    }else
+#endif
+    VKD(vkCmdDraw)(encoder->state->render_command,(uint32_t)count,(uint32_t)instances,(uint32_t)start,0);
+    metal_color_history_written(encoder->state,count!=0 && instances!=0);
     metal_render_storage_written(encoder);
     metal_render_unlock(encoder->command); ++encoder->state->draws; ++encoder->command->recorded_operations;
     LOG_LIMITED(32,"Vulkan draw recorded: %s vertices=%zu",encoder->state->pipeline->vertex->spec->name,count);
+}
+static void metal_render_draw(struct MetalRenderEncoder *encoder,const char *selector,Word primitive,size_t start,size_t count) {
+    metal_render_draw_instances(encoder,selector,primitive,start,count,1);
 }
 static void metal_render_draw_indexed_instances(struct MetalRenderEncoder *encoder,const char *selector,Word primitive,size_t count,Word type,struct MetalBuffer *buffer,size_t offset,size_t instances) {
     metal_render_check(encoder,selector); size_t element=type ? 4 : 2;
@@ -926,6 +990,10 @@ static void metal_render_draw_indexed_instances(struct MetalRenderEncoder *encod
         VKD(vkCmdBindIndexBuffer)(encoder->state->render_command,buffer->buffer,offset,type ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
         encoder->state->bound_index=buffer->buffer; encoder->state->bound_index_offset=offset; encoder->state->bound_index_type=type;
     }
+#if I2A_SHADER_FRAMEBUFFER_FETCH
+    if(encoder->state->pipeline->fetch_mask && !vulkan.raster_order_color)metal_render_fetch_draw(encoder,primitive,0,(uint32_t)count,(uint32_t)instances,1);
+    else
+#endif
     VKD(vkCmdDrawIndexed)(encoder->state->render_command,(uint32_t)count,(uint32_t)instances,0,0,0);
     metal_color_history_written(encoder->state,count!=0 && instances!=0);
     metal_render_storage_written(encoder);
@@ -942,11 +1010,13 @@ static void metal_render_stencil(struct MetalRenderEncoder *encoder,const char *
 static void metal_render_debug_push(struct MetalRenderEncoder *encoder,const char *selector,Word name) { metal_render_check(encoder,selector); if (!name) metal_render_stop("Nil render debug group",selector); ++encoder->state->debug_depth; }
 static void metal_render_debug_pop(struct MetalRenderEncoder *encoder,const char *selector) { metal_render_check(encoder,selector); if (!encoder->state->debug_depth) metal_render_stop("Unbalanced render debug group",selector); --encoder->state->debug_depth; }
 static void metal_render_cleanup(struct MetalCommand *command) {
-    /* Command objects remain addressable by completion blocks; transient native
-     * rendering objects are released only after their real GPU fence finishes. */
+    /* Retain command identity for callbacks; release GPU resources after fence completion. */
     for (struct MetalRenderEncoder *encoder=command->render_encoders;encoder;encoder=encoder->next) {
         metal_render_resolve_cleanup(encoder);
         if (encoder->state->pass_bundle) { metal_pass_bundle_return(encoder->state->pass_bundle); encoder->state->pass_bundle=NULL; }
+        while (encoder->state->retired_pass_bundles) {
+            struct MetalPassBundle *entry=encoder->state->retired_pass_bundles;encoder->state->retired_pass_bundles=entry->next;metal_pass_bundle_return(entry);
+        }
         encoder->state->framebuffer=VK_NULL_HANDLE; encoder->state->first_pass=encoder->state->load_pass=VK_NULL_HANDLE;
         memset(encoder->state->views,0,sizeof(encoder->state->views));
         memset(encoder->state->descriptors,0,sizeof(encoder->state->descriptors));
@@ -984,6 +1054,7 @@ static Method metal_render_method(Word object,const char *selector,const char *r
     if (!strcmp(selector,"setVertexSamplerState:atIndex:") || !strcmp(selector,"setFragmentSamplerState:atIndex:")) return (Method)metal_render_sampler;
     if (!strcmp(selector,"setStencilFrontReferenceValue:backReferenceValue:")) return (Method)metal_render_stencil;
     if (!strcmp(selector,"drawPrimitives:vertexStart:vertexCount:")) return (Method)metal_render_draw;
+    if (!strcmp(selector,"drawPrimitives:vertexStart:vertexCount:instanceCount:")) return (Method)metal_render_draw_instances;
     if (!strcmp(selector,"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:")) return (Method)metal_render_draw_indexed;
     if (!strcmp(selector,"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:")) return (Method)metal_render_draw_indexed_instances;
     if (!strcmp(selector,"pushDebugGroup:")) return (Method)metal_render_debug_push;

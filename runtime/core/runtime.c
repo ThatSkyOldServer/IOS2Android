@@ -36,6 +36,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <math.h>
+#include <float.h>
 #include <ifaddrs.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -61,6 +62,7 @@ static int in_image(Word);
 static Word external_class(const char *);
 static Word class_from_name(const char *);
 static Word host_superclass(Word);
+static int class_inherits(Word,Word);
 static size_t host_allocation_size(Word);
 static uint32_t external_instance_size(Word);
 static int class_layouts_ready;
@@ -71,6 +73,9 @@ static JNIEnv *attached_environment(const char *);
 static Word image_data_normalize(Word);
 static void schedule_queue_function(Word,void (*)(void *),void *,void (*)(void *));
 static void cf_release(Word);
+static int media_cf_reference(Word,int);
+static Word media_writer_allocate(Word);
+static Word media_image_allocate(Word,int);
 static uint32_t guest_image_count(void);
 static const void *guest_image_header(uint32_t);
 static const void *guest_section_data(const void *,const char *,const char *,unsigned long *);
@@ -87,13 +92,22 @@ static Word guest_native_address(Word);
 #define COUNT(array) (sizeof(array)/sizeof((array)[0]))
 
 static _Thread_local jmp_buf boundary;
-struct GuestCallBoundary { jmp_buf environment; struct GuestCallBoundary *previous; };
+struct GuestCallBoundary { jmp_buf environment; struct GuestCallBoundary *previous;void (*unwind_cleanup)(void *);void *unwind_state; };
 static _Thread_local struct GuestCallBoundary *active_guest_call_boundary;
+/* Clear the failure target when guest exceptions unwind a C frame. */
+static void guest_boundary_leave(struct GuestCallBoundary *scope) {
+    if(active_guest_call_boundary!=scope)return;
+    active_guest_call_boundary=scope->previous;
+    if(scope->unwind_cleanup)scope->unwind_cleanup(scope->unwind_state);
+}
+#define GUEST_CALL_BOUNDARY(name) struct GuestCallBoundary name __attribute__((cleanup(guest_boundary_leave)))
 static _Thread_local char status[512], stage[128];
 static Word symbol_objects[COUNT(symbols)][4];
 static Word import_addresses[COUNT(symbols)];
 static const char *const extra_class_names[]={
+    "_OBJC_CLASS_$_I2APixelBuffer", "_OBJC_CLASS_$_I2APixelBufferPool", "_OBJC_CLASS_$_I2AMediaTextureCache", "_OBJC_CLASS_$_I2AMediaTexture",
     "_OBJC_CLASS_$_NSOrderedSet", "_OBJC_CLASS_$_NSMutableOrderedSet",
+    "_OBJC_CLASS_$_NSURLCache", "_OBJC_CLASS_$_NSCachedURLResponse",
     "_OBJC_CLASS_$_NSMutableCharacterSet", "_OBJC_CLASS_$_NSURLResponse", "_OBJC_CLASS_$_NSHTTPURLResponse",
     "_OBJC_CLASS_$_NSURLProtectionSpace", "_OBJC_CLASS_$_NSURLAuthenticationChallenge"
     , "_OBJC_CLASS_$_CALayer", "_OBJC_CLASS_$__UILayoutGuide", "_OBJC_CLASS_$_NSTextCheckingResult", "_OBJC_CLASS_$_NSNotification"
@@ -122,7 +136,7 @@ static const char *const extra_class_names[]={
     , "_OBJC_CLASS_$_CMDeviceMotion", "_OBJC_CLASS_$_CMAttitude", "_OBJC_CLASS_$_MotionSourceDelivery"
     , "_OBJC_CLASS_$_UITouch", "_OBJC_CLASS_$_UIEvent"
     , "_OBJC_CLASS_$_UIResponder", "_OBJC_CLASS_$_UIControl", "_OBJC_CLASS_$_UINavigationItem"
-    , "_OBJC_CLASS_$_UIGestureRecognizer", "_OBJC_CLASS_$_NSFormatter"
+    , "_OBJC_CLASS_$_UIGestureRecognizer", "_OBJC_CLASS_$_UILongPressGestureRecognizer", "_OBJC_CLASS_$_UIPinchGestureRecognizer", "_OBJC_CLASS_$_UIRotationGestureRecognizer", "_OBJC_CLASS_$_NSFormatter"
     , "_OBJC_CLASS_$_ASIdentifierManager"
     , "_OBJC_CLASS_$_SKPayment", "_OBJC_CLASS_$_SKMutablePayment", "_OBJC_CLASS_$_SKPaymentTransaction"
     , "_OBJC_CLASS_$_NSMethodSignature", "_OBJC_CLASS_$_NSInvocation"
@@ -139,11 +153,45 @@ static const char *const extra_class_names[]={
     , "_OBJC_CLASS_$_CNPostalAddress", "_OBJC_CLASS_$_CNMutablePostalAddress"
     , "_OBJC_CLASS_$_UIImagePickerController", "_OBJC_CLASS_$_PHAsset", "_OBJC_CLASS_$_PHFetchResult", "_OBJC_CLASS_$_PHFetchOptions"
     , "_OBJC_CLASS_$_PHImageManager", "_OBJC_CLASS_$_PHImageRequestOptions", "_OBJC_CLASS_$_PHPhotoLibrary"
+    , "_OBJC_CLASS_$_NSTextContainer", "_OBJC_CLASS_$_UITraitCollection", "_OBJC_CLASS_$_UINib", "_OBJC_CLASS_$_NSCoder"
+    , "_OBJC_CLASS_$_I2ANibDecoder", "_OBJC_CLASS_$_I2AAppearance", "_OBJC_CLASS_$_I2ADynamicColor", "_OBJC_CLASS_$_I2ANavigationTransition"
+    , "_OBJC_CLASS_$_UIScreenEdgePanGestureRecognizer", "_OBJC_CLASS_$_UIBarItem", "_OBJC_CLASS_$_UIBarButtonItem"
+    , "_OBJC_CLASS_$_WKWebsiteDataStore"
+    , "_OBJC_CLASS_$_UIImageAsset", "_OBJC_CLASS_$_I2ATransitionCoordinator"
+    , "_OBJC_CLASS_$_NSTextStorage", "_OBJC_CLASS_$_NSLayoutManager"
+    , "_OBJC_CLASS_$_UIFontMetrics", "_OBJC_CLASS_$_I2ATraitRegistration"
+    , "_OBJC_CLASS_$_UIPercentDrivenInteractiveTransition"
+    , "_OBJC_CLASS_$_UIPresentationController"
+    , "_OBJC_CLASS_$_UIViewPropertyAnimator", "_OBJC_CLASS_$_CAAnimationGroup"
+    , "_OBJC_CLASS_$_UIScene", "_OBJC_CLASS_$_UIWindowScene", "_OBJC_CLASS_$_UISceneSession", "_OBJC_CLASS_$_UISceneConfiguration", "_OBJC_CLASS_$_UISceneConnectionOptions","_OBJC_CLASS_$_NSUserActivity"
+    , "_OBJC_CLASS_$_CAAnimation", "_OBJC_CLASS_$_CAPropertyAnimation", "_OBJC_CLASS_$_CABasicAnimation", "_OBJC_CLASS_$_CAKeyframeAnimation", "_OBJC_CLASS_$_CAMediaTimingFunction", "_OBJC_CLASS_$_CASpringAnimation"
+    , "_OBJC_CLASS_$_UITraitUserInterfaceStyle", "_OBJC_CLASS_$_UITraitDisplayScale", "_OBJC_CLASS_$_UITraitUserInterfaceIdiom"
+    , "_OBJC_CLASS_$_UITraitHorizontalSizeClass", "_OBJC_CLASS_$_UITraitVerticalSizeClass", "_OBJC_CLASS_$_UITraitDisplayGamut"
+    , "_OBJC_CLASS_$_UITraitLayoutDirection", "_OBJC_CLASS_$_UITraitForceTouchCapability", "_OBJC_CLASS_$_UITraitAccessibilityContrast"
+    , "_OBJC_CLASS_$_UITraitUserInterfaceLevel", "_OBJC_CLASS_$_UITraitPreferredContentSizeCategory", "_OBJC_CLASS_$_UITraitLegibilityWeight"
 };
 static Word extra_class_objects[COUNT(extra_class_names)][4];
 static void initialize_guest_class(Word cls);
 static void construct_guest_ivars(Word object,Word cls);
 static void ui_application_start(Word,Word);
+static void ui_scene_connect(void);
+static void scene_read_manifest(void);
+static Word scene_window_host(Word), scene_host_for_receiver(Word);
+static void scene_store_key(Word,int);
+static Word scene_key_for_window(Word);
+static jobject scene_activity_for_host(Word);
+static _Atomic(Word) launch_host;
+static Word active_scene_host;
+static _Thread_local jobject callback_activity;
+static _Thread_local Word callback_scene_host;
+struct SceneScope { jobject previous_activity; Word previous_host; };
+static struct SceneScope scene_scope_enter(Word host) {
+    struct SceneScope scope={callback_activity,callback_scene_host};
+    if(host){callback_activity=scene_activity_for_host(host);callback_scene_host=host;}
+    return scope;
+}
+static void scene_scope_leave(struct SceneScope *scope) {callback_activity=scope->previous_activity;callback_scene_host=scope->previous_host;}
+
 static Word controller_view(Word);
 static Word window_controller(Word);
 static void run_interface_preflight(void);
@@ -173,7 +221,11 @@ JNIEXPORT void JNICALL HOST_JNI(HostActivity_configureNetworkDiagnostics)(JNIEnv
 JNIEXPORT void JNICALL HOST_JNI(HostActivity_configureInterfaceDiagnostics)(JNIEnv *env,jobject object,jboolean enabled) { interface_diagnostics_requested=enabled; }
 JNIEXPORT void JNICALL HOST_JNI(HostActivity_configureLabelDiagnostics)(JNIEnv *env,jobject object,jboolean enabled) { business_labels_requested=enabled; }
 #endif
-static _Thread_local uint64_t render_cpu_work[14],render_cpu_calls[14];
+enum {
+    RENDER_CPU_COMMIT_SETUP=14, RENDER_CPU_COMMIT_UPLOAD, RENDER_CPU_COMMIT_END,
+    RENDER_CPU_COMMIT_PROLOGUE, RENDER_CPU_COMMIT_FENCE, RENDER_CPU_COUNT
+};
+static _Thread_local uint64_t render_cpu_work[RENDER_CPU_COUNT],render_cpu_calls[RENDER_CPU_COUNT];
 static uint64_t render_diagnostic_clock(void) {
     if (!render_diagnostics_requested) return 0;
     struct timespec time; clock_gettime(CLOCK_MONOTONIC,&time);
@@ -184,14 +236,62 @@ static void render_diagnostic_cost(unsigned kind,uint64_t begin) {
 }
 static _Thread_local int may_unwind,fatal_guest_thread;
 static JavaVM *java_vm;
-static jobject activity;
+static jobject process_activity;
+static pthread_mutex_t process_host_mutex=PTHREAD_MUTEX_INITIALIZER;
+static jclass host_activity_class;
+
+static void replace_process_host(JNIEnv *env,jobject host) {
+    jobject next=host ? (*env)->NewGlobalRef(env,host) : NULL;
+    pthread_mutex_lock(&process_host_mutex);
+    jobject old=process_activity;
+    process_activity=next;
+    pthread_mutex_unlock(&process_host_mutex);
+    if(old)(*env)->DeleteGlobalRef(env,old);
+}
+static jclass host_class_local(JNIEnv *env) {
+    return (jclass)(*env)->NewLocalRef(env,host_activity_class);
+}
+/* The receiver lives for one JNI call, including a concurrent Activity handoff. */
+static jobject host_activity_local(JNIEnv *env) {
+    jobject owner=callback_activity;
+    if(!owner && gettid()==getpid())owner=scene_activity_for_host(active_scene_host);
+    if(owner)return (*env)->NewLocalRef(env,owner);
+    pthread_mutex_lock(&process_host_mutex);
+    jobject local=process_activity ? (*env)->NewLocalRef(env,process_activity) : NULL;
+    pthread_mutex_unlock(&process_host_mutex);
+    return local;
+}
+#define HOST_RESULT_CALL(name,type,jni_call) \
+static type name(JNIEnv *env,jmethodID method,...) { \
+    jobject owner=host_activity_local(env); \
+    if(!owner)return (type)0; \
+    va_list args;va_start(args,method); \
+    type result=(*env)->jni_call(env,owner,method,args); \
+    va_end(args);(*env)->DeleteLocalRef(env,owner);return result; \
+}
+HOST_RESULT_CALL(host_call_object,jobject,CallObjectMethodV)
+HOST_RESULT_CALL(host_call_boolean,jboolean,CallBooleanMethodV)
+HOST_RESULT_CALL(host_call_int,jint,CallIntMethodV)
+HOST_RESULT_CALL(host_call_long,jlong,CallLongMethodV)
+HOST_RESULT_CALL(host_call_float,jfloat,CallFloatMethodV)
+HOST_RESULT_CALL(host_call_double,jdouble,CallDoubleMethodV)
+#undef HOST_RESULT_CALL
+static void host_call_void(JNIEnv *env,jmethodID method,...) {
+    jobject owner=host_activity_local(env);
+    if(!owner)return;
+    va_list args;va_start(args,method);
+    (*env)->CallVoidMethodV(env,owner,method,args);
+    va_end(args);(*env)->DeleteLocalRef(env,owner);
+}
 static jmethodID preference_method, bundle_file_method, digest_method;
 static jmethodID certificate_method, trust_method;
 static jmethodID system_text_method;
 static jmethodID schedule_operation_method;
 static jmethodID bundle_exists_method;
 static Word system_text(const char *);
-static Word certificate_tag, trust_tag,reachability_tag,security_key_tag,secure_transport_tag;
+static Word certificate_tag, trust_tag,reachability_tag,security_key_tag,secure_transport_tag,security_policy_tag;
+static int security_reference(Word,int);
+static int security_object(Word);
 static void secure_transport_release(Word);
 static void trust_release(Word);
 static char *files_directory;
@@ -202,16 +302,16 @@ static __attribute__((noreturn)) void stop(const char *kind, const char *name) {
     record_failure(kind,name);
     __android_log_print(ANDROID_LOG_ERROR,"I2AGuest","STOP %s | %s %s",stage,kind,name);
     /* Guest jobs may borrow this thread's stack until their original sync. */
-    if(fatal_guest_thread)abort();
+    if(fatal_guest_thread)_exit(EXIT_FAILURE);
     if (active_guest_call_boundary) longjmp(active_guest_call_boundary->environment,1);
     if (may_unwind) longjmp(boundary, 1);
-    abort();
+    _exit(EXIT_FAILURE);
 }
 static __attribute__((noreturn)) void propagate_guest_failure(void) {
-    if(fatal_guest_thread)abort();
+    if(fatal_guest_thread)_exit(EXIT_FAILURE);
     if(active_guest_call_boundary)longjmp(active_guest_call_boundary->environment,1);
     if(may_unwind)longjmp(boundary,1);
-    abort();
+    _exit(EXIT_FAILURE);
 }
 
 __attribute__((visibility("hidden"), noreturn)) void missing_call(unsigned index) {
@@ -328,9 +428,7 @@ static Method lookup_uncached(Word cls, const char *selector) {
     return NULL;
 }
 static Method lookup(Word cls,const char *selector) {
-    /* Only cache class method-list lookup, whose result depends on class and
-     * selector. Framework fallback can depend on object state and stays outside.
-     * Image selectors and registered classes live for the process lifetime. */
+    /* Cache class/selector lookups only; framework fallback may depend on the object. */
     struct MethodLookupEntry { Word cls;const char *selector;Method method;unsigned epoch; };
     static _Thread_local struct MethodLookupEntry cache[256];
     if (!class_layouts_ready || !cls || !in_image((Word)selector) || (!in_image(cls) && !host_symbol(cls)))
@@ -381,6 +479,21 @@ static Word controller_storyboard(Word);
 static Word controller_default_status_style(void) { return 0; }
 static Word controller_default_status_hidden(void) { return 0; }
 static Word interface_orientation(void);
+static void navigation_container_appearance(Word,const char *,unsigned char);
+static Word signature_for_selector(Word,const char *,const char *);
+static void object_forward_invocation(Word,const char *,Word);
+static unsigned char responder_can_perform(Word,const char *,const char *,Word);
+static Word object_dispose(Word);
+static struct MethodRecord object_methods[]={
+    {"retain","@@:",(Method)metal_root_retain},
+    {"release","v@:",(Method)metal_root_release},
+    {"autorelease","@@:",(Method)metal_object_autorelease},
+    {"methodSignatureForSelector:","@24@0:8:16",(Method)signature_for_selector},
+    {"forwardInvocation:","v24@0:8@16",(Method)object_forward_invocation}
+};
+static struct MethodRecord responder_methods[]={
+    {"canPerformAction:withSender:","B32@0:8:16@24",(Method)responder_can_perform}
+};
 static struct MethodRecord view_methods[] = {
     {"preferredStatusBarStyle", "q@:", (Method)controller_default_status_style},
     {"prefersStatusBarHidden", "B@:", (Method)controller_default_status_hidden},
@@ -391,49 +504,72 @@ static struct MethodRecord view_methods[] = {
     {"viewDidLoad", "v@:", (Method)noop}, {"viewWillAppear:", "v@:B", (Method)noop},
     {"viewWillDisappear:", "v@:B", (Method)noop}, {"viewDidLayoutSubviews", "v@:", (Method)noop}
 };
+static struct MethodRecord navigation_methods[]={
+    {"viewWillAppear:","v@:B",(Method)navigation_container_appearance},
+    {"viewDidAppear:","v@:B",(Method)navigation_container_appearance},
+    {"viewWillDisappear:","v@:B",(Method)navigation_container_appearance},
+    {"viewDidDisappear:","v@:B",(Method)navigation_container_appearance}
+};
 static void application_set_delegate(Word,const char *,Word);
+static double application_background_time(void);
 static void user_notification_set_delegate(Word,const char *,Word);
 static Word user_notification_get_delegate(Word,const char *);
 static struct MethodRecord application_methods[]={
-    {"setDelegate:","v@:@",(Method)application_set_delegate}
+    {"setDelegate:","v@:@",(Method)application_set_delegate},
+    {"backgroundTimeRemaining","d@:",(Method)application_background_time}
 };
 static struct MethodRecord user_notification_methods[]={
     {"setDelegate:","v@:@",(Method)user_notification_set_delegate},
     {"delegate","@@:",(Method)user_notification_get_delegate}
 };
-static struct MethodRecord *host_instance_record(const char *name,const char *selector) {
+static struct MethodRecord *host_extra_records(const char *,unsigned *);
+static Word eagl_init(Word,const char *,Word);
+static Word eagl_init_sharegroup(Word,const char *,Word,Word);
+static unsigned char eagl_present(Word,const char *,Word);
+static unsigned char eagl_storage(Word,const char *,Word,Word);
+static struct MethodRecord eagl_methods[]={
+    {"initWithAPI:","@24@0:8Q16",(Method)eagl_init},
+    {"initWithAPI:sharegroup:","@32@0:8Q16@24",(Method)eagl_init_sharegroup},
+    {"presentRenderbuffer:","B24@0:8Q16",(Method)eagl_present},
+    {"renderbufferStorage:fromDrawable:","B32@0:8Q16@24",(Method)eagl_storage}
+};
+struct MetalCommand;
+struct MetalDrawable;
+static void metal_command_present(struct MetalCommand *,const char *,struct MetalDrawable *);
+static struct MethodRecord metal_command_methods[]={
+    {"presentDrawable:","v24@0:8@16",(Method)metal_command_present}
+};
+static struct MethodRecord *host_instance_records(const char *name,unsigned *count) {
+    *count=0;
     if (!name) return NULL;
-    struct MethodRecord *records=NULL; unsigned count=0;
-    if (!strcmp(name,"_OBJC_CLASS_$_UIViewController")) { records=view_methods; count=COUNT(view_methods); }
-    else if (!strcmp(name,"_OBJC_CLASS_$_UIApplication")) { records=application_methods; count=COUNT(application_methods); }
-    else if (!strcmp(name,"_OBJC_CLASS_$_UNUserNotificationCenter")) { records=user_notification_methods; count=COUNT(user_notification_methods); }
+    if (!strcmp(name,"_OBJC_CLASS_$_NSObject")) { *count=COUNT(object_methods); return object_methods; }
+    if (!strcmp(name,"_OBJC_CLASS_$_UIResponder")) { *count=COUNT(responder_methods); return responder_methods; }
+    if (!strcmp(name,"_OBJC_CLASS_$_UIViewController")) { *count=COUNT(view_methods); return view_methods; }
+    if (!strcmp(name,"_OBJC_CLASS_$_UINavigationController")) { *count=COUNT(navigation_methods); return navigation_methods; }
+    if (!strcmp(name,"_OBJC_CLASS_$_UIApplication")) { *count=COUNT(application_methods); return application_methods; }
+    if (!strcmp(name,"_OBJC_CLASS_$_UNUserNotificationCenter")) { *count=COUNT(user_notification_methods); return user_notification_methods; }
+    if (!strcmp(name,"_OBJC_CLASS_$_EAGLContext")) { *count=COUNT(eagl_methods); return eagl_methods; }
+    if (!strcmp(name,"_OBJC_CLASS_$_I2AMetalCommandBuffer")) { *count=COUNT(metal_command_methods); return metal_command_methods; }
+    return host_extra_records(name,count);
+}
+static struct MethodRecord *host_instance_record(const char *name,const char *selector) {
+    unsigned count; struct MethodRecord *records=host_instance_records(name,&count);
     for (unsigned i=0;i<count;++i) if (!strcmp(records[i].name,selector)) return &records[i];
     return NULL;
 }
 
 static Word instance_method(Word cls,const char *selector) {
-    const Word *categories=(const Word *)(aslr+CATEGORIES_OFFSET);
-    while (cls) {
-        struct MethodRecord *added=added_method(cls,selector);
-        if (added) return (Word)added;
-        if (dynamic_class(cls)) { cls=read_word(cls+8); continue; }
-        for (unsigned pos=CATEGORIES_COUNT;pos>0;--pos) {
-            Word category=categories[pos-1];
-            if (read_word(category+8)==cls) {
-                Word method=find_method_record(read_word(category+16),selector);
-                if (method) return method;
-            }
-        }
-        const char *external=host_symbol(cls);
-        if (external) {
-            return (Word)host_instance_record(external,selector);
-        }
-        if (!in_image(cls)) return 0;
-        Word ro=read_word(cls+32)&~(Word)7;
-        Word method=find_method_record(read_word(ro+32),selector);
-        if (method) return method;
-        cls=read_word(cls+8);
+    if (!selector) return 0;
+    for (unsigned depth=0;cls && depth<128;++depth) {
+        if (!in_image(cls) && !dynamic_class(cls) && !host_symbol(cls)) return 0;
+        struct MethodRecord *record=owned_method_record(cls,selector);
+        if (record) return (Word)record;
+        if (host_symbol(cls)) (void)host_superclass(cls);
+        Word parent=read_word(cls+8);
+        if (parent==cls) return 0;
+        cls=parent;
     }
+    if (cls) stop("Invalid method inheritance depth","class_getInstanceMethod");
     return 0;
 }
 
@@ -450,6 +586,15 @@ struct HostObject {
     Word isa;
     Word content[4];
 };
+struct ManagedMethodObject { struct HostObject object; struct MetalLifetime lifetime; };
+static void signature_object_destroy(Word),invocation_object_destroy(Word);
+static Word method_object_allocate(Word cls,void (*destroy)(Word)) {
+    struct ManagedMethodObject *object=calloc(1,sizeof(*object));
+    if (!object) stop("Allocation failed","Method object");
+    object->object.isa=cls;
+    metal_lifetime_init((Word)object,offsetof(struct ManagedMethodObject,lifetime),destroy);
+    return (Word)object;
+}
 
 struct Observer {
     struct HostObject token;
@@ -462,7 +607,7 @@ static struct Observer *observers;
 static pthread_mutex_t observers_mutex=PTHREAD_MUTEX_INITIALIZER;
 static struct HostObject center, bundle;
 static Word bundle_dictionary;
-static struct HostObject process_info, arguments_array, defaults;
+static struct HostObject process_info, defaults;
 static struct HostObject main_thread, application, main_window;
 static Word application_object=(Word)&application;
 static struct HostObject file_manager;
@@ -476,6 +621,8 @@ struct MetalAutoreleasePool {
     size_t count,capacity;
     Word *core_objects;
     size_t core_count,core_capacity;
+    Word *reference_objects;
+    size_t reference_count,reference_capacity;
     struct MetalAutoreleasePool *next;
 };
 static _Thread_local struct MetalAutoreleasePool *metal_pool_tokens;
@@ -504,11 +651,13 @@ static Word pool_push(void) {
     if (token) { metal_pool_tokens=token->next; --metal_pool_token_count; }
     else token=calloc(1,sizeof(*token));
     if (!token) stop("Allocation failed","autorelease pool");
-    token->parent=active_pool; token->next=NULL; token->count=token->core_count=0;
+    token->parent=active_pool; token->next=NULL; token->count=token->core_count=token->reference_count=0;
     active_pool=(Word)token;
     return active_pool;
 }
+static Word core_autorelease(Word);
 static Word metal_object_autorelease(Word object) {
+    if(security_object(object))return core_autorelease(object);
     if (!metal_object_lifetime(object) || !active_pool) return object;
     struct MetalAutoreleasePool *pool=(void *)active_pool;
     if (pool->count==pool->capacity) {
@@ -544,17 +693,30 @@ static Word core_autorelease(Word object) {
     pool->core_objects[pool->core_count++]=object;return object;
 }
 static Word metal_retain_autorelease(Word object) { return metal_object_autorelease(metal_object_retain(object)); }
+static Word dictionary_reference(Word,const char *);
+static Word reference_autorelease(Word object) {
+    if(!object || !active_pool)return object;
+    struct MetalAutoreleasePool *pool=(void *)active_pool;
+    if(pool->reference_count==pool->reference_capacity){
+        size_t capacity=pool->reference_capacity ? pool->reference_capacity*2 : 16;
+        if(capacity<pool->reference_capacity || capacity>SIZE_MAX/sizeof(Word))stop("Autorelease pool too large","Objective-C references");
+        Word *values=realloc(pool->reference_objects,capacity*sizeof(*values));
+        if(!values)stop("Allocation failed","Objective-C autorelease entries");
+        pool->reference_objects=values;pool->reference_capacity=capacity;
+    }
+    pool->reference_objects[pool->reference_count++]=object;return object;
+}
 static void pool_pop(Word token) {
     if (!token || token!=active_pool) stop("Invalid token","autorelease pool");
     struct MetalAutoreleasePool *pool=(void *)token;
     active_pool=pool->parent;
+    while(pool->reference_count)dictionary_reference(pool->reference_objects[--pool->reference_count],"release");
     while(pool->core_count)cf_release(pool->core_objects[--pool->core_count]);
     while (pool->count) metal_object_release(pool->objects[--pool->count]);
-    /* Warmed-up frame/nested pools reuse their entry arrays. Bound the per-
-     * thread cache; an exceptional loading peak must not stay cached forever. */
-    if (metal_pool_token_count<8 && pool->capacity<=4096 && pool->core_capacity<=4096) {
+    /* Bound the per-thread pool cache after allocation peaks. */
+    if (metal_pool_token_count<8 && pool->capacity<=4096 && pool->core_capacity<=4096 && pool->reference_capacity<=4096) {
         pool->next=metal_pool_tokens; metal_pool_tokens=pool; ++metal_pool_token_count;
-    } else { free(pool->objects); free(pool->core_objects); free(pool); }
+    } else { free(pool->objects); free(pool->core_objects); free(pool->reference_objects); free(pool); }
 }
 
 static Word get_main_thread(Word cls) {
@@ -580,7 +742,7 @@ static int access_preference(Word key, int operation) {
     JNIEnv *env=NULL;
     if ((*java_vm)->GetEnv(java_vm,(void **)&env,JNI_VERSION_1_6)!=JNI_OK) stop("Preferences", "detached thread");
     jstring name=(*env)->NewStringUTF(env,key_text);
-    jint result=(*env)->CallIntMethod(env,activity,preference_method,name,operation);
+    jint result=host_call_int(env,preference_method,name,operation);
     (*env)->DeleteLocalRef(env,name);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionDescribe(env);
@@ -654,18 +816,23 @@ static Word host_class_find(const char *name) {
 }
 static void host_class_index_init(void) {
     static const struct { const char *name,*parent; } parents[]={
-        {"UIResponder","NSObject"},{"UIView","UIResponder"},{"UIViewController","UIResponder"},{"UIApplication","UIResponder"},
+        {"UIResponder","NSObject"},{"UIView","UIResponder"},{"UIViewController","UIResponder"},{"UIApplication","UIResponder"},{"UIStackView","UIView"},{"UIDatePicker","UIControl"},{"UIVisualEffect","NSObject"},
         {"UIControl","UIView"},{"UIButton","UIControl"},{"UITextField","UIControl"},{"UISwitch","UIControl"},{"UISlider","UIControl"},{"UISegmentedControl","UIControl"},
         {"UILabel","UIView"},{"UIImageView","UIView"},{"UIWindow","UIView"},{"_UILayoutGuide","UIView"},{"UIScrollView","UIView"},{"UITableView","UIScrollView"},{"UITextView","UIScrollView"},{"UICollectionView","UIScrollView"},
         {"UIActivityIndicatorView","UIView"},{"UIProgressView","UIView"},{"UINavigationBar","UIView"},{"UIToolbar","UIView"},{"UISearchBar","UIView"},{"UITableViewCell","UIView"},{"UIVisualEffectView","UIView"},{"UIAlertView","UIView"},{"UIActionSheet","UIView"},
         {"UINavigationController","UIViewController"},{"UIImagePickerController","UINavigationController"},{"UITableViewController","UIViewController"},{"UICollectionViewController","UIViewController"},
         {"UIActivityViewController","UIViewController"},{"UIAlertController","UIViewController"},{"UISearchController","UIViewController"},{"UISplitViewController","UIViewController"},{"MTKView","UIView"},{"GLKView","UIView"},{"GLKViewController","UIViewController"},
         {"UIBlurEffect","UIVisualEffect"},{"UIPanGestureRecognizer","UIGestureRecognizer"},{"UITapGestureRecognizer","UIGestureRecognizer"},
+        {"UILongPressGestureRecognizer","UIGestureRecognizer"},{"UIPinchGestureRecognizer","UIGestureRecognizer"},{"UIRotationGestureRecognizer","UIGestureRecognizer"},
+        {"UIWindowScene","UIScene"},
+        {"CAPropertyAnimation","CAAnimation"},{"CABasicAnimation","CAPropertyAnimation"},{"CAKeyframeAnimation","CAPropertyAnimation"},{"CASpringAnimation","CABasicAnimation"},{"CAAnimationGroup","CAAnimation"},
+        {"UIScreenEdgePanGestureRecognizer","UIPanGestureRecognizer"},{"UIBarButtonItem","UIBarItem"},{"I2ANibDecoder","NSCoder"},{"I2ADynamicColor","UIColor"},
         {"UNMutableNotificationContent","UNNotificationContent"},{"UNTimeIntervalNotificationTrigger","UNNotificationTrigger"},
         {"UIWebView","UIView"},{"WKWebView","UIView"},
         {"CAMetalLayer","CALayer"},{"CAGradientLayer","CALayer"},{"CAShapeLayer","CALayer"},{"CAEAGLLayer","CALayer"},
         {"NSDecimalNumber","NSNumber"},{"NSNumber","NSValue"},{"NSDirectoryEnumerator","NSEnumerator"},{"NSInvocationOperation","NSOperation"},{"NSBlockOperation","NSOperation"},{"SKMutablePayment","SKPayment"},
         {"NSDateFormatter","NSFormatter"},{"NSNumberFormatter","NSFormatter"},{"NSHTTPURLResponse","NSURLResponse"},
+        {"NSTextStorage","NSMutableAttributedString"},{"NSMutableAttributedString","NSAttributedString"},
         {"CNMutablePostalAddress","CNPostalAddress"},
         {"NSURLSessionDataTask","NSURLSessionTask"},{"NSURLSessionDownloadTask","NSURLSessionTask"},{"NSURLSessionUploadTask","NSURLSessionDataTask"}
     };
@@ -724,21 +891,51 @@ static Word string_from_class(Word cls) {
     return (Word)result;
 }
 
-static Word process_arguments(void) {
-    arguments_array.isa=external_class("_OBJC_CLASS_$_NSArray");
-    return (Word)&arguments_array;
-}
-
-static Word argv_contains(Word self,const char *selector,Word string) {
-    if (!in_image(string) || read_word(string+8)!=0x7c8) stop("Unsupported argument string",selector);
-    return !strcmp((const char *)read_word(string+16),GUEST_EXECUTABLE);
-}
+static Word process_argument_list;
+static Word process_arguments(void) { return process_argument_list; }
 
 static Word class_from_string(Word string) {
     if (!string) return 0;
     return class_from_name(string_bytes(string,"NSClassFromString"));
 }
 
+static void key_observers_remove_object(Word);
+static void operation_native_dispose(Word);
+static void gesture_dispose(Word);
+static void scene_native_dispose(Word);
+static Method native_ownership_method(Word object,const char *selector) {
+    if(object<4096 || (object&(sizeof(Word)-1)))return NULL;
+    Word cls=read_word(object);
+    if(!in_image(cls) && !dynamic_class(cls))return NULL;
+    Method method=lookup(cls,selector);
+    if(method==(Method)metal_root_retain || method==(Method)metal_root_release)return NULL;
+    return method;
+}
+static Word object_destruct_instance(Word object) {
+    if(!object)return 0;
+    struct MetalLifetime *life=allocation_lifetime_find(object);
+    if(!life || !(life->flags&MANAGED_NATIVE))stop("Unregistered native instance","objc_destructInstance");
+    if(__atomic_fetch_or(&life->flags,MANAGED_DESTRUCTED,__ATOMIC_ACQ_REL)&MANAGED_DESTRUCTED)return object;
+    key_observers_remove_object(object);
+    for(Word cls=read_word(object);in_image(cls) || dynamic_class(cls);cls=read_word(cls+8)){
+        struct MethodRecord *record=owned_method_record(cls,".cxx_destruct");
+        if(record && record->implementation)record->implementation(object,".cxx_destruct",0,0,0,0);
+    }
+    operation_native_dispose(object);
+    gesture_dispose(object);
+    scene_native_dispose(object);
+    remove_associated_objects(object);managed_weak_clear(object);return object;
+}
+static Word object_dispose(Word object) {
+    if(!object)return 0;
+    struct MetalLifetime *life=allocation_lifetime_find(object);
+    if(!life || !(life->flags&MANAGED_NATIVE))stop("Native framework payload teardown is unavailable","object_dispose");
+    object_destruct_instance(object);allocation_lifetime_forget(object);free((void *)object);return 0;
+}
+static void native_object_destroy(Word object) {
+    Method destroy=lookup(read_word(object),"dealloc");
+    if(destroy)destroy(object,"dealloc",0,0,0,0);else object_dispose(object);
+}
 static Word guest_object(Word cls) {
     struct DynamicClass *dynamic=dynamic_class(cls);
     if (!in_image(cls) && !dynamic) stop("Invalid Objective-C allocation class",class_name(cls) ? class_name(cls) : "Unregistered class");
@@ -750,6 +947,16 @@ static Word guest_object(Word cls) {
     Word *object=calloc(1,bytes);
     if (!object) stop("Allocation failed",class_name(cls));
     *object=cls;
+    const char *base=external_base(cls);
+    /* Register native storage without changing guest instance sizes. */
+    int swift=0;for(Word c=cls;in_image(c) || dynamic_class(c);c=read_word(c+8))if(in_image(c) && (read_word(c+32)&3)){swift=1;break;}
+    if(!swift && base && (!strcmp(base,"_OBJC_CLASS_$_NSObject") || !strcmp(base,"_OBJC_CLASS_$_NSProxy") ||
+       !strcmp(base,"_OBJC_CLASS_$_NSArray") || !strcmp(base,"_OBJC_CLASS_$_NSMutableArray") ||
+       !strcmp(base,"_OBJC_CLASS_$_NSDictionary") || !strcmp(base,"_OBJC_CLASS_$_NSMutableDictionary") ||
+       !strcmp(base,"_OBJC_CLASS_$_NSOperation") || !strcmp(base,"_OBJC_CLASS_$_NSBlockOperation") ||
+       !strcmp(base,"_OBJC_CLASS_$_NSInvocationOperation") || !strcmp(base,"_OBJC_CLASS_$_NSOperationQueue") ||
+       !strcmp(base,"_OBJC_CLASS_$_UIScene") || !strcmp(base,"_OBJC_CLASS_$_UIWindowScene")))
+        allocation_lifetime_init((Word)object,native_object_destroy,MANAGED_NATIVE);
     construct_guest_ivars((Word)object,cls);
     return (Word)object;
 }
@@ -776,9 +983,7 @@ static void store_strong(Word *slot,Word value) {
     metal_object_retain(value); *slot=value; metal_object_release(previous);
 }
 
-/* Only ObjC atomic-property access uses these short, sharded locks. Render
- * bindings and resource retain/release never take a property lock. Protect the
- * getter's retain against a concurrent setter dropping the last owner. */
+/* Property locks protect getter retains against concurrent setter releases. */
 static pthread_mutex_t metal_property_locks[64]={[0 ... 63]=PTHREAD_MUTEX_INITIALIZER};
 static pthread_mutex_t *metal_property_lock(Word *slot) { return &metal_property_locks[((Word)slot>>3)&63]; }
 static Word get_property(Word object,const char *selector,intptr_t offset,unsigned char atomic) {
@@ -805,20 +1010,68 @@ struct Sequence {
     Word isa, count, mutation;
     size_t capacity;
     Word *items;
+    unsigned owns_items;
 };
-
-static Word new_array(Word cls,const char *selector,const Word *objects,size_t count) {
+static Word dictionary_reference(Word,const char *);
+static Word sequence_item_reference(Word object,const char *selector) {
+    return dictionary_reference(object,selector);
+}
+static int sequence_object_class(Word cls) {
+    const char *name=host_symbol(cls);
+    return name && (!strcmp(name,"_OBJC_CLASS_$_NSArray") || !strcmp(name,"_OBJC_CLASS_$_NSMutableArray") ||
+        !strcmp(name,"_OBJC_CLASS_$_NSSet") || !strcmp(name,"_OBJC_CLASS_$_NSMutableSet") ||
+        !strcmp(name,"_OBJC_CLASS_$_NSOrderedSet") || !strcmp(name,"_OBJC_CLASS_$_NSMutableOrderedSet") ||
+        !strcmp(name,"_OBJC_CLASS_$_PHFetchResult"));
+}
+static void sequence_free(Word);
+static Word new_array_storage(Word cls,const char *selector,const Word *objects,size_t count,unsigned owns_items) {
     if (count>SIZE_MAX/sizeof(Word)) stop("Array too large",selector);
+    if (count && !objects) stop("Nil array buffer",selector);
     struct Sequence *array=calloc(1,sizeof(*array));
     if (!array) stop("Allocation failed",selector);
     array->isa=cls;
-    array->count=array->capacity=count;
+    allocation_lifetime_init((Word)array,sequence_free,0);
+    array->count=array->capacity=count; array->owns_items=owns_items;
     if (count) {
         array->items=malloc(count*sizeof(Word));
         if (!array->items) stop("Allocation failed",selector);
-        memcpy(array->items,objects,count*sizeof(Word));
+        for (size_t i=0;i<count;++i) {
+            if (owns_items && !objects[i]) stop("Nil collection object",selector);
+            array->items[i]=owns_items ? sequence_item_reference(objects[i],"retain") : objects[i];
+        }
     }
     return (Word)array;
+}
+static Word new_array(Word cls,const char *selector,const Word *objects,size_t count) {
+    return new_array_storage(cls,selector,objects,count,sequence_object_class(cls));
+}
+static void sequence_destroy(struct Sequence *array) { metal_object_release((Word)array); }
+static void collection_unwind(void *object) { metal_object_release((Word)object); }
+static void sequence_free(Word object) {
+    struct Sequence *array=(void *)object;
+    Word *items=array->items; size_t count=array->count; unsigned owns=array->owns_items;
+    array->items=NULL; array->count=array->capacity=0; ++array->mutation;
+    if (owns) for (size_t i=0;i<count;++i) sequence_item_reference(items[i],"release");
+    free(items); free(array);
+}
+static Word sequence_copy_storage(struct Sequence *source,Word cls,const char *selector) {
+    size_t count=source->count;
+    Word mutation=source->mutation;
+    struct Sequence *copy=(void *)new_array_storage(cls,selector,NULL,0,source->owns_items);
+    if (count>SIZE_MAX/sizeof(Word)) stop("Array too large",selector);
+    copy->items=count ? malloc(count*sizeof(Word)) : NULL;
+    if (count && !copy->items) stop("Allocation failed",selector);
+    copy->capacity=count;
+    for (size_t i=0;i<count;++i) {
+        Word value=source->items[i];
+        Word held=copy->owns_items ? sequence_item_reference(value,"retain") : value;
+        if (source->mutation!=mutation) {
+            if (copy->owns_items) sequence_item_reference(held,"release");
+            sequence_destroy(copy); stop("Collection changed during copy",selector);
+        }
+        copy->items[copy->count++]=held;
+    }
+    return (Word)copy;
 }
 
 static Word array_count(struct HostObject *array) { return array->content[0]; }
@@ -833,6 +1086,24 @@ static Word array_last(struct HostObject *array,const char *selector) {
     return count ? array_at((void *)array,selector,count-1) : 0;
 }
 
+/* Native NSArray subclasses provide count and objectAtIndex:. */
+struct ArrayView { Word object;size_t count;Method at;struct Sequence *host; };
+static struct ArrayView array_view(Word object,const char *selector) {
+    struct ArrayView view={.object=object};if(!object)return view;Word cls=read_word(object);
+    if(!class_inherits(cls,external_class("_OBJC_CLASS_$_NSArray")))stop("Expected NSArray",selector);
+    if(cls==external_class("_OBJC_CLASS_$_NSArray") || cls==external_class("_OBJC_CLASS_$_NSMutableArray")){
+        view.host=(void *)object;view.count=view.host->count;
+    }else{
+        Method count=lookup(cls,"count");view.at=lookup(cls,"objectAtIndex:");
+        if(!count || count==(Method)array_count || !view.at || view.at==(Method)array_at)stop("Missing native array primitives",selector);
+        view.count=count(object,"count",0,0,0,0);
+    }
+    if(view.count>SIZE_MAX/sizeof(Word))stop("Array too large",selector);return view;
+}
+static Word array_view_at(const struct ArrayView *view,size_t index,const char *selector) {
+    if(index>=view->count)stop("Array index out of range",selector);
+    return view->host ? view->host->items[index] : view->at(view->object,"objectAtIndex:",index,0,0,0);
+}
 static Word new_string(size_t length) {
     if (length>SIZE_MAX-sizeof(struct HostObject)-1) stop("String too large","NSString");
     struct HostObject *string=calloc(1,sizeof(*string)+length+1);
@@ -910,75 +1181,7 @@ static Word array_enumerate(struct Sequence *array,const char *selector,struct E
     return count;
 }
 
-static Word empty_map(Word cls) {
-    struct GuestMap *map=calloc(1,sizeof(*map));
-    if (!map) stop("Allocation failed","NSDictionary");
-    map->isa=cls;
-    return (Word)map;
-}
-
-static size_t map_index(struct GuestMap *map,Word key) {
-    Word string_class=external_class("_OBJC_CLASS_$_NSString");
-    for (size_t index=0;index<map->count;++index) {
-        Word stored=map->entries[index].key;
-        if (key==stored) return index;
-        if (key && read_word(key)==string_class && read_word(stored)==string_class &&
-            !strcmp(string_bytes(key,"dictionary key"),string_bytes(stored,"dictionary key"))) return index;
-    }
-    return map->count;
-}
-
-static Word map_get(struct GuestMap *map,const char *selector,Word key) {
-    size_t index=map_index(map,key);
-    return index<map->count ? map->entries[index].value : 0;
-}
-
-static void map_set(struct GuestMap *map,const char *selector,Word value,Word key) {
-    if (!key || !value) stop("Nil key/value",selector);
-    size_t index=map_index(map,key);
-    if (index==map->count) {
-        if (map->count==map->capacity) {
-            size_t capacity=map->capacity ? map->capacity*2 : 8;
-            struct MapEntry *entries=realloc(map->entries,capacity*sizeof(*entries));
-            if (!entries) stop("Allocation failed",selector);
-            map->entries=entries;
-            map->capacity=capacity;
-        }
-        ++map->count;
-    }
-    map->entries[index]=(struct MapEntry){key,value};
-    ++map->mutation;
-}
-
-static Word map_from_objects(Word cls,const char *selector,Word *values,Word *keys,size_t count) {
-    struct GuestMap *map=(struct GuestMap *)empty_map(cls);
-    for (size_t index=0;index<count;++index) map_set(map,selector,values[index],keys[index]);
-    return (Word)map;
-}
-
-static Word map_count(struct GuestMap *map) { return map->count; }
-
-static Word map_copy(struct GuestMap *map,const char *selector) {
-    int mutable=!strcmp(selector,"mutableCopy");
-    struct GuestMap *copy=(struct GuestMap *)empty_map(external_class(mutable ? "_OBJC_CLASS_$_NSMutableDictionary" : "_OBJC_CLASS_$_NSDictionary"));
-    if (map->count) {
-        copy->entries=malloc(map->count*sizeof(*copy->entries));
-        if (!copy->entries) stop("Allocation failed","NSDictionary copy");
-        memcpy(copy->entries,map->entries,map->count*sizeof(*copy->entries));
-        copy->count=copy->capacity=map->count;
-    }
-    return (Word)copy;
-}
-
-static Word map_enumerate(struct GuestMap *map,const char *selector,struct Enumeration *state,Word *buffer,size_t capacity) {
-    size_t count=map->count-state->cursor;
-    if (count>capacity) count=capacity;
-    for (size_t index=0;index<count;++index) buffer[index]=map->entries[state->cursor+index].key;
-    state->cursor+=count;
-    state->items=buffer;
-    state->mutations=&map->mutation;
-    return count;
-}
+#include "../frameworks/foundation/dictionaries.inc"
 
 static Word bundle_identifier(void) { return copy_string(BUNDLE_ID); }
 
@@ -1030,7 +1233,46 @@ static Word data_with_bytes(Word cls,const char *selector,const void *bytes,size
 }
 
 static Word data_buffer(struct HostObject *object) { return object->content[3]==0x4d444154 || object->content[3]==0x4e444154 ? object->content[1] : (Word)(object+1); }
+static int host_data_layout(Word cls) { return cls==external_class("_OBJC_CLASS_$_NSData") || cls==external_class("_OBJC_CLASS_$_NSMutableData"); }
+static Word data_bytes(Word),data_length(Word);
+static Word native_data_primitive(Word object,const char *selector) {
+    Word cls=read_word(object);
+    if (!class_inherits(cls,external_class("_OBJC_CLASS_$_NSData"))) stop("Expected NSData",selector);
+    Method method=lookup(cls,selector);
+    if (!method || method==(Method)data_buffer || method==(Method)array_count || method==(Method)data_bytes || method==(Method)data_length)
+        stop("Missing native data primitive",selector);
+    return method(object,selector,0,0,0,0);
+}
+static Word data_bytes(Word object) { return !object ? 0 : host_data_layout(read_word(object)) ? data_buffer((void *)object) : native_data_primitive(object,"bytes"); }
+static Word data_length(Word object) { return !object ? 0 : host_data_layout(read_word(object)) ? read_word(object+8) : native_data_primitive(object,"length"); }
+struct DataView { const unsigned char *bytes; size_t length; };
+static struct DataView data_view(Word object,const char *operation) {
+    size_t length=data_length(object); const unsigned char *bytes=(void *)data_bytes(object);
+    if (length && !bytes) stop("Invalid data bytes",operation);
+    return (struct DataView){bytes,length};
+}
 
+/* Owned byte snapshots release their backing allocation. */
+static void owned_data_destroy(Word object) {
+    struct HostObject *data=(void *)object;
+    if(data->content[3]==0x4d444154 && data->content[1]!=(Word)(data+1))free((void *)data->content[1]);
+    free(data);
+}
+static Word owned_data_bytes(Word cls,const char *selector,const void *bytes,size_t length) {
+    Word object=data_with_bytes(cls,selector,bytes,length);allocation_lifetime_init(object,owned_data_destroy,0);return object;
+}
+static Word owned_data_adopt(Word object) {
+    if(object && !metal_object_lifetime(object)){
+        struct HostObject *data=(void *)object;
+        if(!host_data_layout(data->isa) || data->content[3]==0x4e444154)stop("Cannot adopt borrowed data storage","Network data");
+        allocation_lifetime_init(object,owned_data_destroy,0);
+    }
+    return object;
+}
+static Word owned_data_copy(Word source,const char *selector) {
+    if(!source)return 0;struct DataView view=data_view(source,selector);
+    return owned_data_bytes(external_class("_OBJC_CLASS_$_NSData"),selector,view.bytes,view.length);
+}
 static Word encoded_string(Word self,const char *selector,unsigned encoding) {
     struct TextView text=text_view(self,selector);
     unsigned char *bytes=NULL;
@@ -1076,8 +1318,14 @@ static Word encoded_string(Word self,const char *selector,unsigned encoding) {
 static Word map_keys(struct GuestMap *map,const char *selector) {
     Word *keys=calloc(map->count,sizeof(*keys));
     if (!keys && map->count) stop("Allocation failed",selector);
-    for (size_t index=0;index<map->count;++index) keys[index]=map->entries[index].key;
-    Word array=new_array(external_class("_OBJC_CLASS_$_NSArray"),selector,keys,map->count);
+    Word mutation=map->mutation;
+    /* Host arrays remain process-lived; their members must outlive this map. */
+    for (size_t index=0;index<map->count;++index) {
+        keys[index]=sequence_item_reference(map->entries[index].key,"retain");
+        if (map->mutation!=mutation) stop("Dictionary changed during key snapshot",selector);
+    }
+    Word array=new_array_storage(external_class("_OBJC_CLASS_$_NSArray"),selector,keys,map->count,0);
+    ((struct Sequence *)array)->owns_items=1;
     free(keys);
     return array;
 }
@@ -1201,11 +1449,12 @@ static void sort_object_values(Word *items,size_t count,int (*compare)(const voi
 static Word sorted_array(struct Sequence *array,const char *selector,const char *comparison) {
     if (!comparison) stop("Nil collection comparison selector",selector);
     size_t count=array->count;
-    struct Sequence *copy=(void *)new_array(array->isa,selector,array->items,count);
+    struct Sequence *copy=(void *)sequence_copy_storage(array,array->isa,selector);
     sort_object_values(copy->items,count,compare_selected_objects,(void *)comparison,selector);
     return (Word)copy;
 }
 
+#include "darwin/uuid.inc"
 struct CoreUuid { Word tag; unsigned char bytes[16]; unsigned references; };
 static Word allocator_default,uuid_tag,http_message_tag,runloop_source_tag,device_rgb_space_tag;
 static Word device_rgb_space=(Word)&device_rgb_space_tag;
@@ -1220,9 +1469,7 @@ static struct CoreUuid *create_uuid(Word allocator) {
     if (!uuid) stop("Allocation failed","CFUUIDCreate");
     uuid->tag=(Word)&uuid_tag;
     uuid->references=1;
-    arc4random_buf(uuid->bytes,sizeof(uuid->bytes));
-    uuid->bytes[6]=(uuid->bytes[6]&15)|64;
-    uuid->bytes[8]=(uuid->bytes[8]&63)|128;
+    guest_uuid_generate(uuid->bytes);
     return uuid;
 }
 
@@ -1241,6 +1488,8 @@ static Word uuid_string(Word allocator,const struct CoreUuid *uuid) {
 
 static void cf_release(Word object) {
     if (!object) stop("Null object","CFRelease");
+    if(media_cf_reference(object,0))return;
+    if(security_reference(object,0))return;
     if (read_word(object)==(Word)&uuid_tag) {
         struct CoreUuid *uuid=(void *)object;
         if (!__atomic_sub_fetch(&uuid->references,1,__ATOMIC_ACQ_REL)) free(uuid);
@@ -1252,6 +1501,7 @@ static void cf_release(Word object) {
     else if (http_message_release(object) || runloop_source_release(object)) return;
     else if (read_word(object)==(Word)&certificate_tag || read_word(object)==(Word)&reachability_tag || read_word(object)==(Word)&security_key_tag) return;
     else if (!class_name(read_word(object))) stop("Unsupported object","CFRelease");
+    else metal_object_release(object);
 }
 
 static int class_inherits(Word cls,Word target) {
@@ -1424,12 +1674,17 @@ static Word read_dictionary(Word cls,const char *selector,struct HostObject *url
 
 static Word class_of(Word object) { return read_word(object); }
 
+static Method objc_super_forwarding(const Word *,const char *);
+static Method native_array_fallback(Word,const char *);
 __attribute__((used,noinline)) static Method super_lookup(const Word *pair,const char *selector) {
     Word start=pair[1];
     if (!in_image(start) && !dynamic_class(start) && !host_symbol(start)) stop("Unsupported superclass",selector);
     Word parent=read_word(start+8);
     Method result=lookup(parent,selector);
+    if(host_symbol(parent) && !host_symbol(read_word(pair[0])) && class_inherits(parent,external_class("_OBJC_CLASS_$_NSArray"))){Method bridge=native_array_fallback(pair[0],selector);if(bridge)return bridge;}
     if (result) return result;
+    if(!strcmp(selector,"dealloc") && host_symbol(parent) &&
+       (in_image(read_word(pair[0])) || dynamic_class(read_word(pair[0]))))return (Method)object_dispose;
     int class_receiver=guest_class_object(pair[0]) || host_symbol(pair[0])!=NULL;
     const char *receiver=class_name(parent);
     char class_symbol[256];
@@ -1452,12 +1707,12 @@ __attribute__((used,noinline)) static Method super_lookup(const Word *pair,const
     if (!class_receiver && !strcmp(selector,"isKindOfClass:")) return (Method)is_kind_of;
     if (guest_class_object(pair[0]) && (!strcmp(selector,"allocWithZone:") || !strcmp(selector,"alloc"))) return (Method)guest_object;
     if (parent && !strcmp(selector,"init")) return (Method)identity;
-    stop("Unimplemented superclass method",selector);
+    return objc_super_forwarding(pair,selector);
 }
 
 __attribute__((naked)) static void message_super2(void) {
     __asm__ volatile(
-        "sub sp,sp,#208\n stp x0,x1,[sp]\n stp x2,x3,[sp,#16]\n stp x4,x5,[sp,#32]\n"
+        "sub sp,sp,#208\n .cfi_def_cfa_offset 208\n .cfi_offset 30,-136\n stp x0,x1,[sp]\n stp x2,x3,[sp,#16]\n stp x4,x5,[sp,#32]\n"
         "stp x6,x7,[sp,#48]\n stp x8,x30,[sp,#64]\n stp q0,q1,[sp,#80]\n stp q2,q3,[sp,#112]\n"
         "stp q4,q5,[sp,#144]\n stp q6,q7,[sp,#176]\n bl super_lookup\n mov x16,x0\n"
         "ldp q6,q7,[sp,#176]\n ldp q4,q5,[sp,#144]\n ldp q2,q3,[sp,#112]\n ldp q0,q1,[sp,#80]\n"
@@ -1538,7 +1793,7 @@ static Word make_observer(Word self,Word receiver,Word action,Word name,Word obj
     observer->token.isa=external_class("_OBJC_CLASS_$_NSObject");
     observer->center=self; observer->queue=queue; observer->callback=callback; observer->active=1;
     observer->block=block ? (Word)_Block_copy((void *)block) : 0;
-    observer->receiver=receiver;
+    if(callback)observer->receiver=receiver;else store_weak(&observer->receiver,receiver);
     observer->selector=action;
     observer->name=name;
     observer->object=object;
@@ -1651,6 +1906,7 @@ static const char *bundle_relative(const char *path) {
 #include "scheduling/runloop_source.inc"
 #include "../frameworks/foundation/pointer_collections.inc"
 #include "../frameworks/foundation/kvo.inc"
+#include "../frameworks/foundation/progress.inc"
 #include "../frameworks/foundation/notifications.inc"
 #include "../frameworks/foundation/notification_queue.inc"
 #include "../frameworks/network/reachability.inc"
@@ -1658,21 +1914,31 @@ static const char *bundle_relative(const char *path) {
 #include "darwin/sockets.inc"
 #include "../frameworks/uikit/system.inc"
 #include "../frameworks/uikit/views.inc"
+#include "../frameworks/uikit/layer_animations.inc"
+#include "../frameworks/uikit/property_animator.inc"
 
 #include "../frameworks/uikit/touch.inc"
 #include "../frameworks/uikit/text.inc"
+#include "../frameworks/uikit/traits.inc"
+#include "../frameworks/uikit/appearance.inc"
 #include "../frameworks/uikit/input.inc"
 #include "../frameworks/uikit/labels.inc"
+#include "../frameworks/uikit/textkit.inc"
+#include "../frameworks/uikit/containers.inc"
+#include "../frameworks/uikit/navigation_bar.inc"
 #include "../frameworks/uikit/platform.inc"
 #include "../frameworks/uikit/tables.inc"
 #include "../frameworks/uikit/share.inc"
 #include "../frameworks/uikit/photos.inc"
 #include "../frameworks/uikit/alerts.inc"
 #include "../frameworks/uikit/storyboards.inc"
+#include "../frameworks/uikit/scenes.inc"
+#include "../frameworks/uikit/nib.inc"
 #include "../frameworks/foundation/graphics.inc"
 #include "../frameworks/uikit/display_link.inc"
 #include "../frameworks/device/motion.inc"
 #include "../frameworks/foundation/apple_services.inc"
+#include "../frameworks/media/media.inc"
 #include "../frameworks/device/location.inc"
 #include "../frameworks/network/session.inc"
 #include "../frameworks/device/audio_session.inc"
@@ -1683,13 +1949,17 @@ static const char *bundle_relative(const char *path) {
 #include "../frameworks/foundation/keyed_archive.inc"
 #include "../frameworks/network/keychain.inc"
 #include "../frameworks/network/rsa.inc"
+#include "../frameworks/network/ec.inc"
 #include "objc/dynamic.inc"
 #include "../frameworks/foundation/constants.inc"
 #include "objc/layout.inc"
-#include "../frameworks/helpshift.inc"
 
 static Method framework_implementation(Word object,const char *selector,const char *receiver,int class_receiver) {
     Method found;
+    found=media_writer_method(object,selector,receiver,class_receiver);
+    if (found) return found;
+    found=media_image_method(object,selector,receiver,class_receiver);
+    if (found) return found;
     found=invocation_method(object,selector,receiver,class_receiver);
     if (found) return found;
     found=net_service_method(object,selector,receiver,class_receiver);
@@ -1740,6 +2010,12 @@ static Method framework_implementation(Word object,const char *selector,const ch
     if (found) return found;
     found=keyed_archive_method(object,selector,receiver,class_receiver);
     if (found) return found;
+    found=traits_method(object,selector,receiver,class_receiver);
+    if (found) return found;
+    found=appearance_method(object,selector,receiver,class_receiver);
+    if (found) return found;
+    found=nib_method(object,selector,receiver,class_receiver);
+    if (found) return found;
     found=ui_text_method(object,selector,receiver,class_receiver);
     if (found) return found;
     found=ui_input_method(object,selector,receiver,class_receiver);
@@ -1747,6 +2023,8 @@ static Method framework_implementation(Word object,const char *selector,const ch
     found=ui_paragraph_method(object,selector,receiver,class_receiver);
     if (found) return found;
     found=ui_tables_method(object,selector,receiver,class_receiver);
+    if (found) return found;
+    found=ui_containers_method(object,selector,receiver,class_receiver);
     if (found) return found;
     found=ui_labels_method(object,selector,receiver,class_receiver);
     if (found) return found;
@@ -1760,6 +2038,8 @@ static Method framework_implementation(Word object,const char *selector,const ch
     if (found) return found;
     found=storyboards_method(object,selector,receiver,class_receiver);
     if (found) return found;
+    found=scenes_method(object,selector,receiver,class_receiver);
+    if (found) return found;
     found=ui_system_method(object,selector,receiver,class_receiver);
     if (found) return found;
     found=notifications_method(object,selector,receiver,class_receiver);
@@ -1771,6 +2051,10 @@ static Method framework_implementation(Word object,const char *selector,const ch
     found=display_link_method(object,selector,receiver,class_receiver);
     if (found) return found;
     found=motion_method(object,selector,receiver,class_receiver);
+    if (found) return found;
+    found=layer_animations_method(object,selector,receiver,class_receiver);
+    if (found) return found;
+    found=property_animator_method(object,selector,receiver,class_receiver);
     if (found) return found;
     found=views_method(object,selector,receiver,class_receiver);
     if (found) return found;
@@ -1806,20 +2090,29 @@ static Method framework_implementation(Word object,const char *selector,const ch
     if (found) return found;
     found=foundation_method(object,selector,receiver,class_receiver);
     if (found) return found;
+    found=progress_method(object,selector,receiver,class_receiver);
+    if (found) return found;
     found=kvo_method(object,selector,receiver,class_receiver);
     if (found) return found;
     return NULL;
 }
 
+#include "objc/host_records.inc"
+#include "../frameworks/foundation/native_arrays.inc"
 static Method find_implementation_uncached(Word object, const char *selector) {
     if (!object) return NULL;
     const char *external = host_symbol(object);
     Method found = external ? lookup_external_class_method(object,selector) : lookup(read_word(object), selector);
+    if(found && !external && !host_symbol(read_word(object)) && !in_image((Word)found)){
+        for(size_t i=0;i<COUNT(host_array_methods);++i)if(found==host_array_methods[i].implementation){Method bridge=native_array_fallback(object,selector);if(bridge){found=bridge;break;}}
+        for(size_t i=0;i<COUNT(host_mutable_array_methods);++i)if(found==host_mutable_array_methods[i].implementation){Method bridge=native_array_fallback(object,selector);if(bridge){found=bridge;break;}}
+    }
     if (found && runtime_extension.wrap_method) found=runtime_extension.wrap_method(found);
     if (found) return found;
     if (!strcmp(selector,"superclass")) return (Method)object_superclass;
     if (!external && !strcmp(selector,"isKindOfClass:")) return (Method)is_kind_of;
     int class_receiver=external!=NULL || guest_class_object(object);
+    if(!class_receiver){found=native_array_fallback(object,selector);if(found)return found;}
     if (!strcmp(selector,"class")) return class_receiver ? (Method)identity : (Method)class_of;
     if ((!strcmp(selector,"alloc") || !strcmp(selector,"allocWithZone:")) && !external && class_receiver) return (Method)guest_object;
     if (!class_receiver && !strcmp(selector,"init")) {
@@ -1831,7 +2124,7 @@ static Method find_implementation_uncached(Word object, const char *selector) {
     if (found) return found;
     if (receiver && !strcmp(receiver,"_OBJC_CLASS_$_NSArray")) {
         if (external && !strcmp(selector,"arrayWithObjects:count:")) return (Method)new_array;
-        if (!external && object!=(Word)&arguments_array) {
+        if (!external) {
             if (!strcmp(selector,"count")) return (Method)array_count;
             if (!strcmp(selector,"lastObject")) return (Method)array_last;
             if (!strcmp(selector,"sortedArrayUsingSelector:")) return (Method)sorted_array;
@@ -1845,7 +2138,7 @@ static Method find_implementation_uncached(Word object, const char *selector) {
         if (external && !strcmp(selector,"dictionaryWithObjects:forKeys:count:")) return (Method)map_from_objects;
         if (!external) {
             if (!strcmp(selector,"allKeys")) return (Method)map_keys;
-            if (!strcmp(selector,"copy") || !strcmp(selector,"mutableCopy")) return (Method)map_copy;
+            if (!strcmp(selector,"copy") || !strcmp(selector,"copyWithZone:") || !strcmp(selector,"mutableCopy") || !strcmp(selector,"mutableCopyWithZone:")) return (Method)map_copy;
             if (!strcmp(selector,"writeToURL:atomically:")) return (Method)write_dictionary;
             if (!strcmp(selector,"count")) return (Method)map_count;
             if (!strcmp(selector,"objectForKey:") || !strcmp(selector,"objectForKeyedSubscript:")) return (Method)map_get;
@@ -1898,7 +2191,6 @@ static Method find_implementation_uncached(Word object, const char *selector) {
     }
     if (external && !strcmp(external,"_OBJC_CLASS_$_NSProcessInfo") && !strcmp(selector,"processInfo")) return (Method)process_singleton;
     if (object==(Word)&process_info && !strcmp(selector,"arguments")) return (Method)process_arguments;
-    if (object==(Word)&arguments_array && !strcmp(selector,"containsObject:")) return (Method)argv_contains;
     if (external && !strcmp(external,"_OBJC_CLASS_$_NSString") && !strcmp(selector,"stringWithFormat:")) return (Method)darwin_format;
     if (receiver && !strcmp(receiver,"_OBJC_CLASS_$_NSBundle")) {
         if (external && !strcmp(selector,"mainBundle")) return (Method)main_bundle;
@@ -1917,13 +2209,14 @@ static Method find_implementation_uncached(Word object, const char *selector) {
     return NULL;
 }
 
+#include "../frameworks/foundation/collection_returns.inc"
 static Method find_implementation(Word object,const char *selector) {
 #if I2A_DEVELOPMENT
-    if (!__atomic_load_n(&cpu_sampling_active,__ATOMIC_RELAXED)) return find_implementation_uncached(object,selector);
+    if (!__atomic_load_n(&cpu_sampling_active,__ATOMIC_RELAXED)) return collection_return_method(find_implementation_uncached(object,selector),selector);
     const char *saved_selector=sampling_selector; Word saved_class=sampling_class;
     sampling_selector=selector; sampling_class=object ? (host_symbol(object) ? object : read_word(object)) : 0;
 #endif
-    Method result=find_implementation_uncached(object,selector);
+    Method result=collection_return_method(find_implementation_uncached(object,selector),selector);
 #if I2A_DEVELOPMENT
     sampling_selector=saved_selector; sampling_class=saved_class;
 #endif
@@ -1946,7 +2239,7 @@ __attribute__((used,noinline)) static Method i2a_lookup(Word object,const char *
         }
     }
     if (!host_symbol(object)) initialize_guest_class(guest_class_object(object) ? object : read_word(object));
-    Method found=find_implementation(object,selector);
+    Method found=objc_message_method(object,selector);
     if (found && entry) {
         const char *name=host_symbol(cls);
         if (name && (!strncmp(name,"_OBJC_CLASS_$_I2AMetal",22) || !strncmp(name,"_OBJC_CLASS_$_MTL",17) || !strcmp(name,"_OBJC_CLASS_$_NSBundle")))
@@ -1964,7 +2257,7 @@ __attribute__((used,noinline)) static Method i2a_lookup(Word object,const char *
 __attribute__((naked)) static void message_send(void) {
     __asm__ volatile(
         "cbnz x0, 1f\n movi v0.16b,#0\n movi v1.16b,#0\n movi v2.16b,#0\n movi v3.16b,#0\n mov x1,xzr\n ret\n"
-        "1: sub sp,sp,#224\n stp x0,x1,[sp]\n stp x2,x3,[sp,#16]\n stp x4,x5,[sp,#32]\n"
+        "1: sub sp,sp,#224\n .cfi_def_cfa_offset 224\n .cfi_offset 30,-152\n stp x0,x1,[sp]\n stp x2,x3,[sp,#16]\n stp x4,x5,[sp,#32]\n"
         "stp x6,x7,[sp,#48]\n stp x8,x30,[sp,#64]\n stp q0,q1,[sp,#80]\n stp q2,q3,[sp,#112]\n"
         "stp q4,q5,[sp,#144]\n stp q6,q7,[sp,#176]\n mov x2,x30\n bl i2a_lookup\n mov x16,x0\n"
         "ldp q6,q7,[sp,#176]\n ldp q4,q5,[sp,#144]\n ldp q2,q3,[sp,#112]\n ldp q0,q1,[sp,#80]\n"
@@ -1972,8 +2265,7 @@ __attribute__((naked)) static void message_send(void) {
         "ldp x0,x1,[sp]\n add sp,sp,#224\n br x16");
 }
 
-/* The objc_opt_* entry points are message-send optimizations. Route through
- * ordinary dispatch so custom overrides, +initialize and nil semantics survive. */
+/* Preserve overrides, +initialize and nil handling through ordinary dispatch. */
 static Word objc_optimized_send(Word object,const char *selector,Word argument,Word caller) {
     if (!object) return 0;
     Method method=i2a_lookup(object,selector,caller);
@@ -2163,6 +2455,8 @@ __attribute__((used,noinline)) static int protected_open(const char *path,int fl
 }
 __attribute__((naked)) static void darwin_protected_open(void) { __asm__ volatile("mov x4,sp\n b protected_open"); }
 
+#include "darwin/file_locks.inc"
+
 __attribute__((used,noinline)) static int guest_fcntl(int fd,int command,const unsigned char *arguments) {
     if (command==1) return fcntl(fd,F_GETFD);
     if (command==3) {
@@ -2174,6 +2468,11 @@ __attribute__((used,noinline)) static int guest_fcntl(int fd,int command,const u
         if (flags&O_ASYNC) guest|=64;
         if (flags&O_SYNC) guest|=128;
         return guest;
+    }
+    if (command>=7 && command<=9) {
+        struct DarwinFlock *lock;
+        memcpy(&lock,arguments,sizeof(lock));
+        return guest_fcntl_lock(fd,command,lock);
     }
     int argument;
     memcpy(&argument,arguments,sizeof(argument));
@@ -2289,7 +2588,7 @@ static unsigned char *guest_digest(const char *algorithm,const void *input,uint3
     jbyteArray bytes=(*env)->NewByteArray(env,length);
     if (!name || !bytes) stop("Allocation failed",algorithm);
     if (length) (*env)->SetByteArrayRegion(env,bytes,0,length,input);
-    jbyteArray result=(*env)->CallObjectMethod(env,activity,digest_method,name,bytes);
+    jbyteArray result=host_call_object(env,digest_method,name,bytes);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionDescribe(env);
         (*env)->ExceptionClear(env);
@@ -2315,13 +2614,13 @@ static void guest_hmac(unsigned algorithm,const void *key,size_t key_length,cons
     const char *names[]={"HmacSHA1","HmacMD5","HmacSHA256","HmacSHA384","HmacSHA512","HmacSHA224"};
     const unsigned sizes[]={20,16,32,48,64,28};
     if (algorithm>=COUNT(names) || key_length>INT32_MAX || length>INT32_MAX || !output || (!key && key_length) || (!input && length)) stop("Invalid HMAC arguments","CCHmac");
-    JNIEnv *env=attached_environment("CCHmac"); jclass cls=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment("CCHmac"); jclass cls=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,cls,"hmac","(Ljava/lang/String;[B[B)[B");
     jstring name=(*env)->NewStringUTF(env,names[algorithm]); jbyteArray key_bytes=(*env)->NewByteArray(env,(jsize)key_length),data=(*env)->NewByteArray(env,(jsize)length);
     if (!name || !key_bytes || !data) stop("Allocation failed","CCHmac");
     if (key_length) (*env)->SetByteArrayRegion(env,key_bytes,0,(jsize)key_length,key);
     if (length) (*env)->SetByteArrayRegion(env,data,0,(jsize)length,input);
-    jbyteArray digest=(*env)->CallObjectMethod(env,activity,method,name,key_bytes,data);
+    jbyteArray digest=host_call_object(env,method,name,key_bytes,data);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env); stop("Native HMAC provider failed",names[algorithm]); }
     if (!digest || (*env)->GetArrayLength(env,digest)!=(jsize)sizes[algorithm]) stop("Invalid HMAC result",names[algorithm]);
     (*env)->GetByteArrayRegion(env,digest,0,(jsize)sizes[algorithm],output);
@@ -2329,9 +2628,33 @@ static void guest_hmac(unsigned algorithm,const void *key,size_t key_length,cons
 }
 
 #include "../frameworks/foundation/geometry.inc"
+static int dictionary_cf_object(Word object) {
+    Word tag=read_word(object);
+    return tag==(Word)&uuid_tag || tag==(Word)&secure_transport_tag || tag==(Word)&trust_tag ||
+        tag==(Word)&certificate_tag || tag==(Word)&reachability_tag || tag==(Word)&security_key_tag || tag==(Word)&security_policy_tag ||
+        tag==(Word)&http_message_tag || tag==(Word)&runloop_source_tag ||
+        tag==(Word)&drawing_path_tag || tag==(Word)&drawing_gradient_tag || tag==(Word)&drawing_font_tag ||
+        object==(Word)&device_rgb_space || object==(Word)&device_gray_space;
+}
 #include "../frameworks/foundation/crypto.inc"
 #include "darwin/compression.inc"
+#include "darwin/directories.inc"
 static Word resolve_basic_import(const char *name) {
+    if (!strcmp(name,"_opendir") || !strcmp(name,"_opendir$INODE64")) return (Word)guest_opendir;
+    if (!strcmp(name,"_readdir") || !strcmp(name,"_readdir$INODE64")) return (Word)guest_readdir;
+    if (!strcmp(name,"_closedir")) return (Word)guest_closedir;
+    if (!strcmp(name,"_rewinddir")) return (Word)guest_rewinddir;
+    if (!strcmp(name,"_telldir")) return (Word)guest_telldir;
+    if (!strcmp(name,"_seekdir")) return (Word)guest_seekdir;
+    Word uuid=resolve_uuid_import(name); if (uuid) return uuid;
+    if (!strcmp(name,"_pipe")) return (Word)pipe;
+    if (!strcmp(name,"_sleep")) return (Word)sleep;
+    if (!strcmp(name,"_nanosleep")) return (Word)nanosleep;
+    if (!strcmp(name,"_getgid")) return (Word)getgid;
+    if (!strcmp(name,"_compress")) return (Word)compress;
+    if (!strcmp(name,"_compress2")) return (Word)compress2;
+    if (!strcmp(name,"_compressBound")) return (Word)compressBound;
+    if (!strcmp(name,"_uncompress")) return (Word)uncompress;
     if (!strcmp(name,"_objc_opt_class")) return (Word)objc_opt_class;
     if (!strcmp(name,"_objc_opt_self")) return (Word)objc_opt_self;
     if (!strcmp(name,"_objc_opt_new")) return (Word)objc_opt_new;
@@ -2353,6 +2676,7 @@ static Word resolve_basic_import(const char *name) {
 }
 static Word resolve_import(unsigned index) {
     const char *name = symbols[index];
+    Word media=media_export(index);if(media)return media;
     Word basic=resolve_basic_import(name);if(basic)return basic;
     Word selector=resolve_selector_import(name);if(selector)return selector;
     Word compression=resolve_compression_import(name);if(compression)return compression;
@@ -2419,6 +2743,8 @@ static Word resolve_import(unsigned index) {
     if (keychain_import) return keychain_import;
     Word rsa_import=resolve_rsa_import(name);
     if (rsa_import) return rsa_import;
+    Word ec_import=resolve_ec_import(name);
+    if (ec_import) return ec_import;
     Word tls_import=resolve_secure_transport_import(name);
     if (tls_import) return tls_import;
     if (!strcmp(name,"_MTLCreateSystemDefaultDevice")) return (Word)metal_default_device;
@@ -2440,6 +2766,7 @@ static Word resolve_import(unsigned index) {
     }
     if (!strcmp(name,"_UIImagePNGRepresentation")) return (Word)image_png;
     if (!strcmp(name,"_UIImageWriteToSavedPhotosAlbum")) return (Word)image_write_album;
+    if (!strcmp(name,"_UISaveVideoAtPathToSavedPhotosAlbum")) return (Word)video_write_album;
     if (!strcmp(name,"_objc_enumerationMutation")) return (Word)enumeration_mutation;
     if (!strcmp(name,"_SecCertificateCreateWithData")) return (Word)certificate_create;
     if (!strcmp(name,"_SecCertificateCopyData")) return (Word)certificate_copy_data;
@@ -2448,6 +2775,11 @@ static Word resolve_import(unsigned index) {
     if (!strcmp(name,"_SecTrustSetAnchorCertificates")) return (Word)trust_anchors;
     if (!strcmp(name,"_SecTrustSetAnchorCertificatesOnly")) return (Word)trust_only_anchors;
     if (!strcmp(name,"_SecTrustEvaluate")) return (Word)trust_evaluate;
+    if (!strcmp(name,"_SecTrustCreateWithCertificates")) return (Word)trust_create;
+    if (!strcmp(name,"_SecTrustSetPolicies")) return (Word)trust_set_policies;
+    if (!strcmp(name,"_SecPolicyCreateBasicX509")) return (Word)basic_x509_policy;
+    if (!strcmp(name,"_SecPolicyCreateSSL")) return (Word)ssl_policy;
+    if (!strcmp(name,"_SecPolicyCreateRevocation")) return (Word)revocation_policy;
     if (!strcmp(name,"_sysctlbyname")) return (Word)system_control;
     if (!strcmp(name,"_objc_initWeak") || !strcmp(name,"_objc_storeWeak")) return (Word)store_weak;
     if (!strcmp(name,"_objc_loadWeak")) return (Word)load_weak;
@@ -2548,7 +2880,7 @@ static Word resolve_import(unsigned index) {
     const char *const compatible[] = {"malloc","calloc","realloc","free","memcpy","memset","memmove","memcmp","memchr",
                                       "strlen","strnlen","strcpy","strncpy","strcmp","strncmp","strdup","strchr","strrchr","strstr",
                                       "strcat","strncat","strlcpy","strspn","strpbrk","strtok","strtok_r","strtod","strtof","strtol","strtoul","strtoll","strtoull","strcoll",
-                                      "atoi","atol","atof","strerror","qsort","bsearch","getenv","rand","srand","drand48","arc4random","arc4random_uniform",
+                                      "atoi","atol","atoll","atof","strerror","qsort","bsearch","getenv","rand","srand","drand48","arc4random","arc4random_uniform",
                                       "__memcpy_chk","__memmove_chk","__memset_chk","__strcpy_chk","__strncpy_chk","__strcat_chk","__strncat_chk","__strlcpy_chk",
                                       "getpid","getppid","getuid","geteuid","write","remove","rename","unlink",
                                       "fopen","fclose","fread","fwrite","fflush","fseek","fseeko","ftell","ftello",
@@ -2568,10 +2900,6 @@ static Word resolve_import(unsigned index) {
     }
     if (functions[index]) return (Word)guest_gates + 8*index;
     if (!strncmp(name,"_OBJC_CLASS_$_",14) || !strncmp(name,"_OBJC_METACLASS_$_",18)) return (Word)symbol_objects[index];
-    if (strstr(name,"Notification") && strncmp(name,"_OBJC_",6)) {
-        symbol_objects[index][0]=(Word)&symbol_objects[index][1];
-        return (Word)symbol_objects[index];
-    }
     return 0;
 }
 
@@ -2594,7 +2922,7 @@ static Word guest_find_export(const char *name,int main_only,Word storage[4]) {
     if (constant) return constant;
     Word (*const resolvers[])(const char *)={
         resolve_basic_import,resolve_selector_import,resolve_compression_import,
-        geometry_export,resolve_accessibility_import,resolve_crypto_import,resolve_core_import,resolve_keychain_import,resolve_rsa_import,resolve_secure_transport_import,
+        geometry_export,resolve_accessibility_import,resolve_crypto_import,resolve_core_import,resolve_keychain_import,resolve_rsa_import,resolve_ec_import,resolve_secure_transport_import,
         resolve_atomic_import,
         resolve_audio_unit_import,resolve_audio_file_import,resolve_audio_queue_import,resolve_audio_services_import,resolve_objc_import,resolve_dynamic_import,
         resolve_http_message_import,resolve_stream_import,resolve_runloop_source_import,resolve_uniform_type_import,resolve_reachability_import,
@@ -2643,9 +2971,9 @@ static void fixups(void) {
     char inventory_path[PATH_MAX];
     snprintf(inventory_path,sizeof(inventory_path),"%s/compatibility-imports.tsv",files_directory);
     JNIEnv *inventory_env=attached_environment("Import inventory");
-    jclass inventory_class=(*inventory_env)->GetObjectClass(inventory_env,activity);
+    jclass inventory_class=host_class_local(inventory_env);
     jmethodID inventory_directory=(*inventory_env)->GetMethodID(inventory_env,inventory_class,"compatibilityDirectory","()Ljava/lang/String;");
-    jstring inventory_folder=(*inventory_env)->CallObjectMethod(inventory_env,activity,inventory_directory);
+    jstring inventory_folder=host_call_object(inventory_env,inventory_directory);
     if (!(*inventory_env)->ExceptionCheck(inventory_env) && inventory_folder) {
         const char *folder=(*inventory_env)->GetStringUTFChars(inventory_env,inventory_folder,NULL);
         if (folder) { snprintf(inventory_path,sizeof(inventory_path),"%s/compatibility-imports.tsv",folder); (*inventory_env)->ReleaseStringUTFChars(inventory_env,inventory_folder,folder); }
@@ -2700,11 +3028,12 @@ static void run_loads(unsigned classes_first,unsigned classes_count,unsigned cat
 #else
 static void run_interface_preflight(void) {}
 #endif
-JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_startGuest)(JNIEnv *env,jobject instance,jstring files_path) {
+JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_startGuest)(JNIEnv *env,jobject instance,jlong host,jstring files_path) {
     if (!started && setjmp(boundary)==0) {
         may_unwind=1;
         (*env)->GetJavaVM(env,&java_vm);
-        activity=(*env)->NewGlobalRef(env,instance);
+        launch_host=host;
+        replace_process_host(env,instance);
         jclass host_type=(*env)->GetObjectClass(env,instance);
         jmethodID assets_method=(*env)->GetMethodID(env,host_type,"getAssets","()Landroid/content/res/AssetManager;");
         jobject assets=(*env)->CallObjectMethod(env,instance,assets_method);
@@ -2720,7 +3049,7 @@ JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_startGuest)(JNIEnv *env,jobject 
         certificate_method=(*env)->GetMethodID(env,(*env)->GetObjectClass(env,instance),"certificate","([B)Ljava/security/cert/X509Certificate;");
         trust_method=(*env)->GetMethodID(env,(*env)->GetObjectClass(env,instance),"validateTrust","([Ljava/security/cert/X509Certificate;[Ljava/security/cert/X509Certificate;Z)Z");
         system_text_method=(*env)->GetMethodID(env,(*env)->GetObjectClass(env,instance),"systemText","(Ljava/lang/String;)Ljava/lang/String;");
-        schedule_operation_method=(*env)->GetMethodID(env,(*env)->GetObjectClass(env,instance),"scheduleOperation","(JZ)V");
+        schedule_operation_method=(*env)->GetStaticMethodID(env,host_activity_class,"scheduleOperation","(JZ)V");
         started=1;
         snprintf(stage,sizeof(stage),"%s (%u)",GUEST_APP_NAME,GUEST_APP_BUILD);
         const char *path=(*env)->GetStringUTFChars(env,files_path,NULL);
@@ -2730,11 +3059,16 @@ JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_startGuest)(JNIEnv *env,jobject 
         if (!files_directory) stop("Allocation failed","Android files directory");
         fixups();
         realize_class_layouts();
-        initialize_helpshift_bridge();
+        Word arguments[COUNT(guest_launch_argv)-1];
+        for(size_t i=0;i<COUNT(arguments);++i)
+            arguments[i]=string_from_utf8(external_class("_OBJC_CLASS_$_NSString"),"Process arguments",guest_launch_argv[i]);
+        process_argument_list=new_array(external_class("_OBJC_CLASS_$_NSArray"),"Process arguments",arguments,COUNT(arguments));
+        for(size_t i=0;i<COUNT(arguments);++i)metal_object_release(arguments[i]);
         initialize_extension();
         initialize_dispatch_loop();
         Word *inits=(Word *)(aslr+INIT_OFFSET);
-        char *argv[]={GUEST_EXECUTABLE,NULL};
+        char **argv=guest_launch_argv;
+        int argc=COUNT(guest_launch_argv)-1;
         char *empty[]={NULL};
 #ifdef I2A_GUEST_COLLECTION
         for(unsigned image=0;image<COUNT(guest_initialization_order);++image){
@@ -2745,19 +3079,19 @@ JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_startGuest)(JNIEnv *env,jobject 
             for(unsigned index=first;index<first+count;++index){
                 snprintf(stage,sizeof(stage),"Initializer %u/%u: %s",index-first+1,count,guest_image_name(guest_initialization_order[image].image));
                 LOG("%s",stage);
-                ((void (*)(int,char **,char **,char **))(inits[index]))(1,argv,empty,empty);
+                ((void (*)(int,char **,char **,char **))(inits[index]))(argc,argv,empty,empty);
             }
         }
 #else
         run_loads(0,LOAD_CLASSES_COUNT,0,LOAD_CATEGORIES_COUNT);
         for (unsigned index=0;index<INIT_COUNT;++index) {
             snprintf(stage,sizeof(stage),"Initializer %u/%d at 0x%lx",index+1,INIT_COUNT,inits[index]-aslr+GUEST_IMAGE_BASE);
-            ((void (*)(int,char **,char **,char **))(inits[index]))(1,argv,empty,empty);
+            ((void (*)(int,char **,char **,char **))(inits[index]))(argc,argv,empty,empty);
         }
 #endif
         snprintf(stage,sizeof(stage),"LC_MAIN at 0x%lx",GUEST_IMAGE_BASE+ENTRY);
         LOG("%s",stage);
-        int code=((int (*)(int,char **))(aslr+ENTRY))(1,argv);
+        int code=((int (*)(int,char **))(aslr+ENTRY))(argc,argv);
         snprintf(status,sizeof(status),"Guest exited with code %d",code);
     }
     may_unwind=0;
@@ -2780,7 +3114,8 @@ static void initialize_extension(void) {
     static struct I2ARuntimeAPI api;
     api=(struct I2ARuntimeAPI){I2A_RUNTIME_INTERFACE,sizeof(api),aslr,get_root,
         extension_first_responder,extension_display,class_name,class_from_name,find_implementation,
-        attributed_string,copy_string,extension_empty_products,stop};
+        attributed_string,copy_string,extension_empty_products,stop,media_encode_srgb_pixel_buffer,
+        metal_library_reference};
     const struct I2AExtension *selected=i2a_extension_initialize(&api);
     if (!selected || selected->version!=I2A_RUNTIME_INTERFACE || selected->size!=sizeof(*selected))
         stop("Incompatible external runtime interface","extension");

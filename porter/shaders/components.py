@@ -1,9 +1,4 @@
-"""Conservative component usage for separate sampled images in validated SPIR-V.
-
-Only narrow direct image -> sample -> scalar literal extract chains. Unknown
-instructions, opaque aliases or vector uses leave the binding at all components.
-This is a build-time hint; it does not rewrite the shader or its interface.
-"""
+"""Infer sampled components conservatively; unknown uses require all components."""
 from collections import defaultdict
 import struct
 

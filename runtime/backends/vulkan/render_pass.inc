@@ -1,6 +1,4 @@
-/* A Metal encoder can split for feedback copies or resource transitions. Record
- * discardable segments in secondary buffers so only the last segment discards.
- * Store-only passes stay inline; command pools recycle segments after the fence. */
+/* Use secondary buffers for split passes so only the final segment discards attachments. */
 static void metal_render_storage_barrier(struct MetalRenderEncoder *);
 static void metal_render_segment_begin(struct MetalRenderEncoder *encoder) {
     struct MetalCommandPool *pool=encoder->command->pool_owner;

@@ -31,6 +31,21 @@ static void ui_table_controller_load(Word,Word);
 static void ui_table_controller_appear(Word);
 static void ui_search_sync(Word);
 static void ui_toolbar_sync(Word);
+static void ui_widget_sync(Word);
+static void ui_stack_prepare(Word);
+static struct GuestSize ui_widget_intrinsic(Word);
+static struct GuestSize ui_view_constrained_size(Word,double);
+static double ui_view_baseline(Word,unsigned);
+static void ui_bar_background_sync(Word);
+static void ui_navigation_bar_sync(Word);
+static void ui_navigation_bar_attach(Word);
+static void ui_navigation_item_changed(Word);
+static Word view_window(Word);
+static Word view_traits(Word,const char *);
+static Word view_tint(Word);
+static _Thread_local Word current_color_traits;
+static _Thread_local Word current_system_traits;
+static Word traits_current(Word,const char *);
 static Word ui_search_controller_load(Word);
 static void ui_search_modal_event(Word,unsigned);
 static void ui_search_geometry(Word);
@@ -50,6 +65,7 @@ static void ui_scroll_input_delegate(Word,Word);
 static Word ui_alert_initialize(Word,const char *);
 static void ui_view_order_sync(Word);
 static void view_request_layout(Word,const char *);
+static Word layout_root(Word);
 static void view_layout_if_needed(Word,const char *);
 static void controller_geometry(Word);
 static struct GuestSize ui_view_intrinsic_size(Word);
@@ -58,8 +74,10 @@ static int ui_view_rendered(Word);
 static void ui_view_load_content(Word,const char *,const double *);
 static void ui_view_request_display(Word,const char *);
 static void ui_view_load_label(Word,plist_t);
+static void ui_view_load_progress(Word,plist_t);
 static Word storyboard_startup(Word);
 static void load_storyboard_view(Word,Word);
+static void controller_load_nib(Word,const char *);
 static void window_schedule_presentation(Word);
 static void window_set_hidden(Word,const char *,unsigned char);
 static int window_lifecycle_ready;
@@ -72,12 +90,18 @@ static void view_animation_change(Word);
 struct ViewState {
     Word object,parent,children,layer,controller,view,owner_window,image_name,background,presented,presenting,modal_alert,popover,navigation_bar,storyboard,nib_name,nib_bundle;
     Word navigation_item,title,prompt,left_item,right_item,back_item,archived_graph;
-    void *control,*web,*scroll,*input,*table,*cell,*search,*bar;
+    Word transition_coordinator;
+    Word trait_override,trait_registrations;
+    Word window_scene,render_host;
+    Word presentation_controller,transitioning_delegate;
+    void *control,*web,*scroll,*input,*table,*cell,*search,*bar,*stack,*widget,*navigation,*bar_background,*navigation_bar_state,*presentation_state,*image_animation;
+    float hugging[2],compression[2];
+    unsigned content_priorities;
     struct ControllerPresentation *presentation_host;
     struct GuestSize preferred_size;
     void *composition;
     Word host_container;
-    Word accessibility_label;
+    Word accessibility_label,tint;
     Word constraints,gestures;
     struct GuestRect margins;
     struct GuestRect frame,bounds;
@@ -93,12 +117,19 @@ struct ViewState {
     unsigned display_epoch;
     unsigned appearance_pending,appeared;
     unsigned composition_synced;
+    unsigned interface_style;
     Word composition_owner;
     float presentation[VIEW_PRESENTATION_FIELDS];
     float *composition_clips;Word *composition_clip_owners;unsigned composition_clip_count;
     struct ViewState *next;
 };
 static struct ViewState *view_states;
+static struct Sequence *ui_array_snapshot(Word object,const char *selector) {
+    struct ArrayView view=array_view(object,selector);struct Sequence *copy=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);
+    if(!failed)for(size_t i=0;i<view.count;++i)sequence_add(copy,selector,array_view_at(&view,i,selector));
+    active_guest_call_boundary=call.previous;if(failed){sequence_destroy(copy);propagate_guest_failure();}return copy;
+}
 static struct ViewState *existing_view_state(Word object){for(struct ViewState *state=view_states;state;state=state->next)if(state->object==object)return state;return NULL;}
 static struct ViewState *view_state(Word object) {
     struct ViewState *known=existing_view_state(object);if(known)return known;
@@ -107,6 +138,7 @@ static struct ViewState *view_state(Word object) {
     state->object=object; state->alpha=1; state->scale=screen_scale(); state->interaction=1; state->autoresizes=1; state->translates=1;
     state->hidden=class_inherits(read_word(object),external_class("_OBJC_CLASS_$_UIWindow"));
     state->margins=(struct GuestRect){8,8,8,8};
+    state->hugging[0]=state->hugging[1]=250;state->compression[0]=state->compression[1]=750;
     state->edges=15; state->automatic_insets=1; state->clears_selection=1; state->opaque=!class_inherits(read_word(object),external_class("_OBJC_CLASS_$_UILabel"));
     state->children=sequence_empty(external_class("_OBJC_CLASS_$_NSMutableArray"));
     state->next=view_states; view_states=state;
@@ -119,6 +151,16 @@ static Word application_windows(void) {
 }
 static void view_sync_subtree(Word object) {
     struct ViewState *state=view_state(object);
+    Word host=scene_host_for_receiver(object);
+    if(state->layer && host)__atomic_store_n(&view_state(state->layer)->render_host,host,__ATOMIC_RELEASE);
+    struct SceneScope scope=scene_scope_enter(host);
+    Word previous=current_color_traits,system=current_system_traits;
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary,.unwind_cleanup=(void (*)(void *))scene_scope_leave,.unwind_state=&scope};active_guest_call_boundary=&call;
+    int failed=setjmp(call.environment);
+    if(!failed){
+    if(!current_system_traits)current_system_traits=traits_current(external_class("_OBJC_CLASS_$_UITraitCollection"),"View synchronization");
+    current_color_traits=view_traits(object,"View synchronization");
+    if(state->controller && view_state(state->controller)->view==object && class_inherits(read_word(state->controller),external_class("_OBJC_CLASS_$_UINavigationController")))ui_navigation_bar_attach(state->controller);
     if(ui_color_pattern_image(state->background))layer_state(view_layer(object));
     ui_label_sync(object);
     ui_web_sync(object);
@@ -126,10 +168,15 @@ static void view_sync_subtree(Word object) {
     ui_table_sync(object);
     ui_search_sync(object);
     ui_toolbar_sync(object);
+    if(state->widget)ui_widget_sync(object);
+    ui_navigation_bar_sync(object);ui_bar_background_sync(object);
     ui_view_composition_sync(object);
     if(state->layer)ui_layer_sync_tree(state->layer);
     struct Sequence *children=(void *)state->children;
     for (size_t i=0;i<children->count;++i) view_sync_subtree(children->items[i]);
+    }
+    active_guest_call_boundary=call.previous;current_color_traits=previous;current_system_traits=system;scene_scope_leave(&scope);
+    if(failed)propagate_guest_failure();
 }
 static Word view_init_frame(Word object,const char *selector,struct GuestRect frame) {
     struct ViewState *state=view_state(object);
@@ -157,7 +204,7 @@ static struct GuestSize view_intrinsic_for_layout(Word object) {
     return ui_view_intrinsic_size(object);
 }
 static void view_draw_rect(Word object,const char *selector,struct GuestRect rect) {}
-static void view_background(Word object,const char *selector,Word color) { view_state(object)->background=color; view_sync_subtree(object); }
+static void view_background(Word object,const char *selector,Word color) { store_strong(&view_state(object)->background,color); view_sync_subtree(object); }
 static Word view_get_background(Word object) { return view_state(object)->background; }
 static double view_window_level(Word object) { for (Word current=object;current;current=view_state(current)->parent) if (class_inherits(read_word(current),external_class("_OBJC_CLASS_$_UIWindow"))) return view_state(current)->window_level; return 0; }
 static void window_set_level(Word object,const char *selector,double value) { if (!isfinite(value)) stop("Invalid window level",selector); view_state(object)->window_level=value; view_sync_subtree(object); }
@@ -254,21 +301,30 @@ static Word view_find_tag(Word object,const char *selector,long tag) {
     return 0;
 }
 static void view_remove(Word object) {
+    Word held=sequence_item_reference(object,"retain");
     struct ViewState *state=view_state(object);
-    if (state->parent) sequence_remove((void *)view_state(state->parent)->children,"removeFromSuperview",object);
+    Word previous=state->parent;
+    if (previous) sequence_remove((void *)view_state(previous)->children,"removeFromSuperview",object);
     layer_backing_remove(object);
     state->parent=0;
     view_sync_subtree(object);
+    if(previous)view_request_layout(previous,"removeFromSuperview");
+    sequence_item_reference(held,"release");
 }
 static void view_add(Word object,const char *selector,Word child) {
     if (!child) stop("Nil subview",selector);
     for (Word ancestor=object;ancestor;ancestor=view_state(ancestor)->parent) if (ancestor==child) stop("Cyclic UIView tree",selector);
+    Word held=sequence_item_reference(child,"retain");
     view_remove(child);
     view_state(child)->parent=object;
     sequence_add((void *)view_state(object)->children,selector,child);
     layer_backing_add(object,child);
+    if(view_state(child)->layout_managed)view_state(layout_root(object))->layout_managed=1;
+    view_request_layout(object,selector);
     view_sync_subtree(child);
     ui_view_order_sync(object);
+    view_request_layout(child,selector);
+    sequence_item_reference(held,"release");
 }
 static Word view_superview(Word object) { return view_state(object)->parent; }
 static Word view_subviews(Word object) { return sequence_copy((void *)view_state(object)->children,"copy"); }
@@ -319,16 +375,24 @@ static Word view_layer(Word object) {
         Word layer=layer_class ? layer_class(cls,"layerClass",0,0,0,0) : default_layer_class();
         state->layer=host_allocate(layer);
         struct ViewState *layer_state=view_state(state->layer);
-        layer_state->view=object;
+        layer_state->view=object;__atomic_store_n(&layer_state->render_host,scene_host_for_receiver(object),__ATOMIC_RELEASE);
         layer_state->clips=state->clips;
         layer_state->frame=state->bounds; layer_state->bounds=state->bounds; layer_state->scale=state->scale;
     }
     return state->layer;
 }
+static void navigation_update_content(Word);
+static void navigation_update_content_animated(Word,Word);
+static Word navigation_get_delegate(Word);
+static void navigation_set_delegate(Word,const char *,Word);
+static Word navigation_interactive_pop(Word,const char *);
+static void navigation_bind_view(Word,Word),navigation_view_ready(Word,Word);
+static void navigation_check_mutation(Word,const char *);
 static void controller_load_view(Word object,const char *selector) {
     struct ViewState *state=view_state(object);
     if (state->archived_graph) { load_storyboard_view(object,state->archived_graph); return; }
-    if (state->deferred_storyboard || state->nib_name) stop("Archived controller view decoding unavailable",selector);
+    if (state->nib_name) {controller_load_nib(object,selector);return;}
+    if (state->deferred_storyboard) stop("Archived controller has no view or nib resource",selector);
     Word cls=read_word(object),view_cls=external_class(class_inherits(cls,external_class("_OBJC_CLASS_$_UITableViewController")) ? "_OBJC_CLASS_$_UITableView" : "_OBJC_CLASS_$_UIView");
     state->view=view_init_frame(host_allocate(view_cls),selector,screen_bounds());
     ui_table_controller_load(object,state->view);
@@ -348,6 +412,7 @@ static Word controller_view(Word object) {
     if (state->view) {
         view_state(state->view)->controller=object;
         if(!state->view_did_load && !state->loading_view){state->view_did_load=1;Method loaded=find_implementation(object,"viewDidLoad");if(loaded)loaded(object,"viewDidLoad",0,0,0,0);}
+        if(!state->loading_view && class_inherits(read_word(object),external_class("_OBJC_CLASS_$_UINavigationController")))navigation_view_ready(object,state->view);
     }
     return state->view;
 }
@@ -371,12 +436,13 @@ static void view_strong_property(Word *slot,Word value) {
 }
 static Word navigation_item_title(Word object) { return view_state(object)->title; }
 static void navigation_item_set_title(Word object,const char *selector,Word title) {
-    struct ViewState *state=view_state(object); view_strong_property(&state->title,title ? text_copy(title,"copy") : 0);
+    struct ViewState *state=view_state(object); view_strong_property(&state->title,title ? text_copy(title,"copy") : 0);ui_navigation_item_changed(object);
 }
 static Word controller_navigation_item(Word object) {
     struct ViewState *state=view_state(object);
     if (!state->navigation_item) {
         state->navigation_item=host_allocate(external_class("_OBJC_CLASS_$_UINavigationItem"));
+        view_state(state->navigation_item)->controller=object;
         navigation_item_set_title(state->navigation_item,"setTitle:",state->title);
     }
     return state->navigation_item;
@@ -401,18 +467,21 @@ static void navigation_item_set_value(Word object,const char *selector,Word valu
         !strncmp(selector,"setRightBarButtonItem:",22) ? &state->right_item :
         !strcmp(selector,"setBackBarButtonItem:") ? &state->back_item : !strcmp(selector,"setTitleView:") ? &state->view : &state->prompt;
     if (slot==&state->prompt) value=value ? text_copy(value,"copy") : 0;
-    view_strong_property(slot,value);
+    view_strong_property(slot,value);ui_navigation_item_changed(object);
 }
 static void controller_set_view(Word object,const char *selector,Word view) {
     struct ViewState *state=view_state(object);
     if (state->view==view) return;
+    int navigation=class_inherits(read_word(object),external_class("_OBJC_CLASS_$_UINavigationController"));
+    if(navigation)navigation_bind_view(object,0);
     Word parent=state->view ? view_state(state->view)->parent : 0;
      
     if (!parent) parent=state->owner_window;
     if (state->view) { view_state(state->view)->controller=0; view_remove(state->view); }
-    state->view=view;
+    store_strong(&state->view,view);
     if (view) view_state(view)->controller=object;
     if (!view) state->view_did_load=0;
+    if(navigation){navigation_bind_view(object,view);if(!state->loading_view)navigation_update_content(object);}
     if (parent && view) view_add(parent,selector,view);
 }
 static Word controller_loaded(Word object) { return view_state(object)->view!=0; }
@@ -420,8 +489,8 @@ static void controller_geometry(Word object) {
     struct ViewState *controller=view_state(object);if(controller->presentation_host){controller_presentation_resize(object);return;} if (!controller->view || !controller->owner_window) return;
     struct ViewState *window=view_state(controller->owner_window); struct GuestRect frame={0,0,window->bounds.width,window->bounds.height};
     JNIEnv *env=attached_environment("UIViewController extended layout"); static jmethodID insets_method;
-    if (!insets_method) { jclass cls=(*env)->GetObjectClass(env,activity); insets_method=(*env)->GetMethodID(env,cls,"guestSafeInsets","()[I"); (*env)->DeleteLocalRef(env,cls); }
-    jintArray insets=(*env)->CallObjectMethod(env,activity,insets_method); jint values[4]={0};
+    if (!insets_method) { jclass cls=host_class_local(env); insets_method=(*env)->GetMethodID(env,cls,"guestSafeInsets","()[I"); (*env)->DeleteLocalRef(env,cls); }
+    jintArray insets=host_call_object(env,insets_method); jint values[4]={0};
     if (insets && (*env)->GetArrayLength(env,insets)==4) (*env)->GetIntArrayRegion(env,insets,0,4,values);
     if (insets) (*env)->DeleteLocalRef(env,insets);
     double scale=screen_scale();
@@ -483,10 +552,21 @@ static Word controller_navigation(Word object) {
 static Word controller_navigation_bar(Word object) {
     struct ViewState *state=view_state(object);
     if (!state->navigation_bar) state->navigation_bar=host_allocate(external_class("_OBJC_CLASS_$_UINavigationBar"));
+    view_state(state->navigation_bar)->controller=object;
     return state->navigation_bar;
 }
+static Word navigation_bar_hidden(Word object) { return view_state(controller_navigation_bar(object))->hidden; }
+static void navigation_set_bar_hidden(Word object,const char *selector,unsigned char hidden,unsigned char animated) {
+    Word bar=controller_navigation_bar(object);struct ViewState *state=view_state(bar);hidden=hidden!=0;
+    if(state->hidden==hidden)return;
+    if(animated && view_window(bar))stop("Unsupported animated navigation-bar visibility",selector);
+    state->hidden=hidden;ui_navigation_bar_attach(object);
+    Word view=view_state(object)->view;
+    if(view){view_request_layout(view,selector);view_sync_subtree(view);}else view_sync_subtree(bar);
+}
+static void navigation_set_bar_hidden_plain(Word object,const char *selector,unsigned char hidden) { navigation_set_bar_hidden(object,selector,hidden,0); }
 static Word navigation_bar_style(Word object) { return view_state(object)->bar_style; }
-static void navigation_bar_set_style(Word object,const char *selector,long style) { view_state(object)->bar_style=style; }
+static void navigation_bar_set_style(Word object,const char *selector,long style) { if(style<0 || style>1)stop("Invalid navigation bar style",selector);view_state(object)->bar_style=style;view_sync_subtree(object); }
 static Word controller_nib_name(Word object) { return view_state(object)->nib_name; }
 static Word controller_nib_bundle(Word object) { return view_state(object)->nib_bundle; }
 static Word navigation_top(Word object) {
@@ -500,27 +580,40 @@ static Word navigation_visible(Word object) {
     return top && view_state(top)->presented ? view_state(top)->presented : top;
 }
 static void navigation_push(Word object,const char *selector,Word controller,Word animated) {
-    if (!controller || controller==object || view_state(controller)->parent) stop("Invalid navigation push",selector);
-    view_add(object,selector,controller);
+    navigation_check_mutation(object,selector);
+    if (!controller || !class_inherits(read_word(controller),external_class("_OBJC_CLASS_$_UIViewController")) || controller==object || view_state(controller)->parent) stop("Invalid navigation push",selector);
+    view_add(object,selector,controller);navigation_update_content_animated(object,animated);
 }
 static Word navigation_pop(Word object,const char *selector,Word animated) {
+    navigation_check_mutation(object,selector);
     struct Sequence *children=(void *)view_state(object)->children;
     if (children->count<=1) return 0;
-    Word controller=children->items[children->count-1]; view_remove(controller); return controller;
+    Word controller=sequence_item_reference(children->items[children->count-1],"retain");view_remove(controller);
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);
+    if(!failed)navigation_update_content_animated(object,animated);
+    active_guest_call_boundary=call.previous;
+    if(failed){sequence_item_reference(controller,"release");propagate_guest_failure();}
+    if(metal_object_lifetime(controller))return metal_object_autorelease(controller);
+    return reference_autorelease(controller);
 }
-static void navigation_set_controllers(Word object,const char *selector,struct Sequence *controllers,Word animated) {
-    if (!controllers || !controllers->count) stop("Empty navigation stack",selector);
+static void navigation_set_controllers(Word object,const char *selector,Word input,Word animated) {
+    navigation_check_mutation(object,selector);
+    struct Sequence *controllers=ui_array_snapshot(input,selector);
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);
+    if(!failed){
+    if (!controllers->count) stop("Empty navigation stack",selector);
     for (size_t i=0;i<controllers->count;++i) {
         Word child=controllers->items[i];
-        if (!child || child==object || (view_state(child)->parent && view_state(child)->parent!=object)) stop("Invalid navigation child",selector);
+        if (!child || !class_inherits(read_word(child),external_class("_OBJC_CLASS_$_UIViewController")) || child==object || (view_state(child)->parent && view_state(child)->parent!=object)) stop("Invalid navigation child",selector);
         for (size_t j=0;j<i;++j) if (controllers->items[j]==child) stop("Duplicate navigation child",selector);
     }
     struct Sequence *children=(void *)view_state(object)->children;
-    if (controllers==children) return;
     while (children->count) view_remove(children->items[children->count-1]);
-    for (size_t i=0;i<controllers->count;++i) view_add(object,selector,controllers->items[i]);
+    for (size_t i=0;i<controllers->count;++i) view_add(object,selector,controllers->items[i]);navigation_update_content_animated(object,animated);
+    }
+    active_guest_call_boundary=call.previous;sequence_destroy(controllers);if(failed)propagate_guest_failure();
 }
-static void navigation_set_controllers_plain(Word object,const char *selector,struct Sequence *controllers) { navigation_set_controllers(object,selector,controllers,0); }
+static void navigation_set_controllers_plain(Word object,const char *selector,Word controllers) { navigation_set_controllers(object,selector,controllers,0); }
 static Word navigation_init_root(Word object,const char *selector,Word controller) { navigation_push(object,selector,controller,0); return object; }
 static void controller_set_modal_popover(Word object,const char *selector,Word enabled) { view_state(object)->modal_in_popover=enabled!=0; }
 static Word controller_modal_popover(Word object) { return view_state(object)->modal_in_popover; }
@@ -574,31 +667,53 @@ static void window_set_controller(Word object,const char *selector,Word controll
         if (previous->view) view_remove(previous->view);
         previous->owner_window=0;
     }
-    window->controller=controller;
+    store_strong(&window->controller,controller);
     if(object==key_window)root_controller=controller;
     if (controller) {
         view_state(controller)->owner_window=object;
         if(!window->hidden)window_schedule_presentation(object);
     }
 }
-static void window_present(void *value) {
-    Word object=(Word)value;struct ViewState *window=view_state(object);window->appearance_pending=0;
-    Word controller=window->controller;if(window->hidden || !controller || !window_lifecycle_ready)return;
+static void window_notify_ready(void) {
+    JNIEnv *env=attached_environment("Window presentation");static jmethodID ready;if(!ready){jclass cls=host_class_local(env);ready=(*env)->GetMethodID(env,cls,"guestWindowReady","()V");(*env)->DeleteLocalRef(env,cls);}host_call_void(env,ready);
+    if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android window presentation failed","UIWindow");}
+}
+static void window_present_in_scene(Word object) {
+    struct ViewState *window=view_state(object);
+    if(window->hidden || !window_lifecycle_ready)return;
+    Word controller=window->controller;
+    if(!controller){
+        if(((struct Sequence *)window->children)->count){view_sync_subtree(object);window_notify_ready();}
+        return;
+    }
     struct ViewState *state=view_state(controller);Word view=controller_view(controller);if(!view)return;
     if(!state->appeared){ui_table_controller_appear(controller);Method callback=find_implementation(controller,"viewWillAppear:");if(callback)callback(controller,"viewWillAppear:",0,0,0,0);}
     if(window->hidden || window->controller!=controller)return;
     if(view_state(view)->parent!=object)view_add(object,"Window presentation",view);
     controller_geometry(controller);view_request_layout(view,"Window presentation");view_layout_if_needed(view,"Window presentation");view_sync_subtree(view);
     if(!state->appeared){state->appeared=1;Method callback=find_implementation(controller,"viewDidAppear:");if(callback)callback(controller,"viewDidAppear:",0,0,0,0);}
-    JNIEnv *env=attached_environment("Window presentation");static jmethodID ready;if(!ready){jclass cls=(*env)->GetObjectClass(env,activity);ready=(*env)->GetMethodID(env,cls,"guestWindowReady","()V");(*env)->DeleteLocalRef(env,cls);}(*env)->CallVoidMethod(env,activity,ready);
-    if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android window presentation failed","UIWindow");}
+    window_notify_ready();
+}
+static void window_present(void *value) {
+    Word window=(Word)value;
+    view_state(window)->appearance_pending=0;
+    Word host=scene_window_host(window);
+    if(!scene_activity_for_host(host))return;
+    struct SceneScope scope=scene_scope_enter(host);
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary,.unwind_cleanup=(void (*)(void *))scene_scope_leave,.unwind_state=&scope};
+    active_guest_call_boundary=&call;
+    int failed=setjmp(call.environment);
+    if(!failed)window_present_in_scene(window);
+    active_guest_call_boundary=call.previous;
+    scene_scope_leave(&scope);
+    if(failed)propagate_guest_failure();
 }
 static void window_schedule_presentation(Word object){struct ViewState *state=view_state(object);if(window_lifecycle_ready && !state->hidden && !state->appearance_pending){state->appearance_pending=1;schedule_main_function(window_present,(void *)object);}}
-static Word window_is_key(Word object){return key_window==object;}
-static void window_become_key(Word object,const char *selector){key_window=object;root_controller=view_state(object)->controller;}
-static void window_resign_key(Word object,const char *selector){if(key_window==object){key_window=0;root_controller=0;}}
+static Word window_is_key(Word object){return scene_key_for_window(object)==object;}
+static void window_become_key(Word object,const char *selector){scene_store_key(object,1);if(!active_scene_host || scene_window_host(object)==active_scene_host){key_window=object;root_controller=view_state(object)->controller;}}
+static void window_resign_key(Word object,const char *selector){scene_store_key(object,0);if(key_window==object){key_window=0;root_controller=0;}}
 static void window_make_key(Word object,const char *selector){
-    if(key_window==object)return;Word previous=key_window;
+    Word previous=scene_key_for_window(object);if(previous==object)return;
     if(previous){Method callback=find_implementation(previous,"resignKeyWindow");if(callback)callback(previous,"resignKeyWindow",0,0,0,0);platform_notification("UIWindowDidResignKeyNotification",previous,0);}
     window_become_key(object,selector);Method callback=find_implementation(object,"becomeKeyWindow");if(callback && callback!=(Method)window_become_key)callback(object,"becomeKeyWindow",0,0,0,0);platform_notification("UIWindowDidBecomeKeyNotification",object,0);
 }
@@ -704,7 +819,7 @@ static void view_set_transform(Word object,const char *selector,struct GuestAffi
 static Word layer_initialize(Word object) { layer_state(object);return object; }
 static Word layer_create(Word cls) { return layer_initialize(host_allocate(cls)); }
 static void layer_backing_remove(Word object) {
-    Word layer=view_state(object)->layer;if(!layer)return;struct ViewState *view=view_state(layer);if(view->parent)sequence_remove((void *)view_state(view->parent)->children,"Backing layer removal",layer);view->parent=0;
+    Word layer=view_state(object)->layer;if(!layer)return;Word held=sequence_item_reference(layer,"retain");struct ViewState *view=view_state(layer);if(view->parent)sequence_remove((void *)view_state(view->parent)->children,"Backing layer removal",layer);view->parent=0;sequence_item_reference(held,"release");
 }
 static void layer_backing_add(Word parent,Word child) {
     Word layer=view_state(parent)->layer;if(!layer || !layer_state(layer)->children_ready)return;
@@ -725,15 +840,15 @@ static void layer_changed(Word object) {
 static Word layer_sublayers(Word object) { layer_materialize_children(object);return sequence_copy((void *)view_state(object)->children,"CALayer sublayers"); }
 static void layer_remove(Word object,const char *selector) {
     struct ViewState *view=view_state(object);if(view->view)stop("Direct removal of a UIView backing layer is unavailable",selector);
-    Word parent=view->parent;if(parent)sequence_remove((void *)view_state(parent)->children,selector,object);view->parent=0;ui_layer_sync_tree(object);if(parent)layer_changed(parent);
+    Word held=sequence_item_reference(object,"retain"),parent=view->parent;if(parent)sequence_remove((void *)view_state(parent)->children,selector,object);view->parent=0;ui_layer_sync_tree(object);if(parent)layer_changed(parent);sequence_item_reference(held,"release");
 }
 static void layer_insert(Word object,const char *selector,Word child,Word index) {
     if(!layer_object(child))stop("Invalid sublayer",selector);if(view_state(child)->view)stop("Reparenting a UIView backing layer is unavailable",selector);
     for(Word parent=object;parent;parent=layer_superlayer(parent))if(parent==child)stop("Cyclic layer tree",selector);
     layer_materialize_children(object);struct Sequence *children=(void *)view_state(object)->children;if(index>children->count)stop("Sublayer index out of range",selector);
     if(view_state(child)->parent==object){size_t old=0;while(old<children->count && children->items[old]!=child)++old;if(old<children->count && old<index)--index;}
-    if(view_state(child)->parent)layer_remove(child,selector);view_state(child)->parent=object;sequence_add(children,selector,child);
-    if(index+1<children->count){memmove(children->items+index+1,children->items+index,(children->count-index-1)*sizeof(Word));children->items[index]=child;++children->mutation;}layer_changed(object);
+    Word held=sequence_item_reference(child,"retain");if(view_state(child)->parent)layer_remove(child,selector);view_state(child)->parent=object;sequence_add(children,selector,child);
+    if(index+1<children->count){memmove(children->items+index+1,children->items+index,(children->count-index-1)*sizeof(Word));children->items[index]=child;++children->mutation;}layer_changed(object);sequence_item_reference(held,"release");
 }
 static void layer_add(Word object,const char *selector,Word child) { layer_materialize_children(object);layer_insert(object,selector,child,((struct Sequence *)view_state(object)->children)->count); }
 static void layer_insert_relative(Word object,const char *selector,Word child,Word sibling) {
@@ -750,7 +865,7 @@ static void layer_set_children(Word object,const char *selector,Word value) {
     if(input)for(size_t i=0;i<input->count;++i){if(!layer_object(input->items[i]) || view_state(input->items[i])->view)stop("Unsupported backing layer mutation",selector);for(Word p=object;p;p=layer_superlayer(p))if(p==input->items[i])stop("Cyclic layer tree",selector);for(size_t j=0;j<i;++j)if(input->items[j]==input->items[i])stop("Duplicate sublayer",selector);}
     for(size_t i=0;i<children->count;++i)if(view_state(children->items[i])->view)stop("Replacing UIView backing sublayers is unavailable",selector);
     Word copy=input ? sequence_copy(input,"copy") : sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));while(children->count)layer_remove(children->items[children->count-1],selector);
-    struct Sequence *items=(void *)copy;for(size_t i=0;i<items->count;++i)layer_add(object,selector,items->items[i]);free(items->items);free(items);
+    struct Sequence *items=(void *)copy;for(size_t i=0;i<items->count;++i)layer_add(object,selector,items->items[i]);sequence_destroy(items);
 }
 static struct ViewState *layer_geometry(Word object) { struct ViewState *view=view_state(object);return view->view ? view_state(view->view) : view; }
 static struct GuestRect layer_frame(Word object) { struct ViewState *view=layer_geometry(object);return ui_project_rect(ui_local_matrix(view->object),(struct GuestRect){0,0,view->bounds.width,view->bounds.height}); }
@@ -801,12 +916,12 @@ static void layer_set_value(Word object,const char *selector,Word value) {
     if(!strcmp(selector,"setBackgroundColor:") || !strcmp(selector,"setBorderColor:")){if(value && !class_inherits(read_word(value),external_class("_OBJC_CLASS_$_UIColor")))stop("Unsupported layer color",selector);
         if(!strcmp(selector,"setBorderColor:") && ui_color_pattern_image(value))stop("Pattern border colors are unavailable",selector);
         if(!strcmp(selector,"setBorderColor:"))layer->border=value;else {layer->background_set=1;if(view->view)view_state(view->view)->background=value;else layer->background=value;}}
-    else if(!strcmp(selector,"setContents:")){if(value && !class_inherits(read_word(value),external_class("_OBJC_CLASS_$_UIImage")))stop("Unsupported layer image contents",selector);layer->contents=value;}
+    else if(!strcmp(selector,"setContents:")){if(value && !class_inherits(read_word(value),external_class("_OBJC_CLASS_$_UIImage")))stop("Unsupported layer image contents",selector);store_strong(&layer->contents,value);}
     else if(!strcmp(selector,"setContentsGravity:")){const char *name=value ? string_bytes(value,selector) : "resize";const char *valid[]={"resize","resizeAspect","resizeAspectFill","center","top","bottom","left","right","topLeft","topRight","bottomLeft","bottomRight"};unsigned found=0;for(unsigned i=0;i<COUNT(valid);++i)found|=!strcmp(name,valid[i]);if(!found)stop("Unsupported layer contents gravity",selector);layer->gravity=copy_string(name);}
     else if(!strcmp(selector,"setType:")){if(value && strcmp(string_bytes(value,selector),"axial"))stop("Unsupported gradient type",selector);layer->type=value ? text_copy(value,"copy") : 0;}
     else {if(value && !class_inherits(read_word(value),external_class("_OBJC_CLASS_$_NSArray")))stop("Invalid gradient array",selector);struct Sequence *values=(void *)value;
         if(values)for(size_t i=0;i<values->count;++i){if(!strcmp(selector,"setColors:")){if(!class_inherits(read_word(values->items[i]),external_class("_OBJC_CLASS_$_UIColor")) || ui_color_pattern_image(values->items[i]))stop("Unsupported gradient color",selector);}else {if(!class_inherits(read_word(values->items[i]),external_class("_OBJC_CLASS_$_NSNumber")))stop("Invalid gradient location",selector);double p=numeric_double((void *)values->items[i]);if(!isfinite(p) || p<0 || p>1 || (i && p<numeric_double((void *)values->items[i-1])))stop("Invalid gradient stops",selector);}}
-        Word copy=value ? sequence_copy((void *)value,"copy") : 0;Word *slot=!strcmp(selector,"setColors:") ? &layer->colors : &layer->locations;Word old=*slot;*slot=copy;if(old){struct Sequence *sequence=(void *)old;free(sequence->items);free(sequence);}}
+        Word copy=value ? sequence_copy((void *)value,"copy") : 0;Word *slot=!strcmp(selector,"setColors:") ? &layer->colors : &layer->locations;Word old=*slot;*slot=copy;if(old){struct Sequence *sequence=(void *)old;sequence_destroy(sequence);}}
     layer_changed(object);
 }
 static struct GuestPoint layer_gradient_point(Word object,const char *selector) { return !strcmp(selector,"startPoint") ? layer_state(object)->start : layer_state(object)->end; }
@@ -853,7 +968,7 @@ static Word view_opacity_parent(Word object) {
 }
 struct ViewAnimationCompletion { Word block,delegate,identifier,context;const char *started,*stopped; };
 static void view_animation_completion_free(struct ViewAnimationCompletion *value) { if(value->block)_Block_release((void *)value->block);destroy_weak(&value->delegate);metal_object_release(value->identifier);free(value); }
-JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_completeViewAnimation)(JNIEnv *env,jobject activity,jlong token,jint event,jboolean completed) {
+JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_completeViewAnimation)(JNIEnv *env,jobject host_instance,jlong token,jint event,jboolean completed) {
     struct ViewAnimationCompletion *value=(void *)token;if(!value)return NULL;may_unwind=1;snprintf(stage,sizeof(stage),"UIView animation callback");int failed=setjmp(boundary);
     if(!failed){Word delegate=load_weak_retained(&value->delegate);const char *selector=event==0 ? value->started : value->stopped;Method method=delegate && selector ? find_implementation(delegate,selector) : NULL;
         if(method){if(event==0)method(delegate,selector,value->identifier,value->context,0,0);else method(delegate,selector,value->identifier,completed,value->context,0);}metal_object_release(delegate);
@@ -869,7 +984,7 @@ static void view_animation_submit(struct ViewAnimation *context,const char *sele
     for (struct ViewOpacity *item=context->sources;item;item=item->next) ++sources;
     if (!count && !completion && !context->legacy) { view_animation_free(context); return; }
     JNIEnv *env=attached_environment(selector); static jmethodID animate;
-    if (!animate) { jclass type=(*env)->GetObjectClass(env,activity); animate=(*env)->GetMethodID(env,type,"animateGuestViews","([J[F[F[J[I[J[F[F[FJJIFFFJ)V"); (*env)->DeleteLocalRef(env,type); }
+    if (!animate) { jclass type=host_class_local(env); animate=(*env)->GetMethodID(env,type,"animateGuestViews","([J[F[F[J[I[J[F[F[FJJIFFFJ)V"); (*env)->DeleteLocalRef(env,type); }
     jlongArray changed=(*env)->NewLongArray(env,sources),tokens=(*env)->NewLongArray(env,count),chain=(*env)->NewLongArray(env,ancestors);
     jintArray offsets=(*env)->NewIntArray(env,count+1);
     jfloatArray before=(*env)->NewFloatArray(env,sources),after=(*env)->NewFloatArray(env,sources),model=(*env)->NewFloatArray(env,ancestors);
@@ -891,7 +1006,7 @@ static void view_animation_submit(struct ViewAnimation *context,const char *sele
     }
     (*env)->SetIntArrayRegion(env,offsets,count,1,&cursor);
     struct ViewAnimationCompletion *record=NULL;if(completion || context->legacy){record=calloc(1,sizeof(*record));if(!record){view_animation_free(context);stop("Allocation failed",selector);}record->block=completion ? (Word)_Block_copy((void *)completion) : 0;record->identifier=context->identifier ? metal_object_retain(context->identifier) : 0;record->context=context->context;record->started=context->started;record->stopped=context->stopped;Word delegate=load_weak_retained(&context->delegate);store_weak(&record->delegate,delegate);metal_object_release(delegate);}
-    (*env)->CallVoidMethod(env,activity,animate,changed,before,after,tokens,offsets,chain,model,geometry_before,geometry_after,(jlong)(duration*1000),(jlong)(delay*1000),(jint)options,(jfloat)context->damping,(jfloat)context->velocity,(jfloat)context->repeat,(jlong)record);
+    host_call_void(env,animate,changed,before,after,tokens,offsets,chain,model,geometry_before,geometry_after,(jlong)(duration*1000),(jlong)(delay*1000),(jint)options,(jfloat)context->damping,(jfloat)context->velocity,(jfloat)context->repeat,(jlong)record);
     (*env)->DeleteLocalRef(env,changed); (*env)->DeleteLocalRef(env,tokens); (*env)->DeleteLocalRef(env,chain); (*env)->DeleteLocalRef(env,offsets); (*env)->DeleteLocalRef(env,before); (*env)->DeleteLocalRef(env,after); (*env)->DeleteLocalRef(env,model);(*env)->DeleteLocalRef(env,geometry_before);(*env)->DeleteLocalRef(env,geometry_after);view_animation_free(context);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env);if(record)view_animation_completion_free(record);stop("Android animation failed",selector); }
 }
@@ -899,7 +1014,7 @@ static void view_animate_mode(Word cls,const char *selector,double duration,doub
     if (!isfinite(duration) || !isfinite(delay) || duration<0 || delay<0 || duration+delay>(double)INT64_MAX/1000.0) stop("Invalid animation time",selector);
     struct ViewAnimation *context=calloc(1,sizeof(*context)); if (!context) stop("Allocation failed",selector);context->previous=view_animation;context->duration=duration;context->delay=delay;context->options=options;context->damping=damping;context->velocity=velocity;
     if(context->previous){if(!(options&32))context->duration=context->previous->duration;if(!(options&64))context->options=(options&~(Word)(3<<16))|(context->previous->options&(3<<16));}
-    view_animation=context;struct GuestCallBoundary call={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);
+    view_animation=context;GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);
     if(!failed && animation){struct Block_layout *block=(void *)animation;((void (*)(Word))block->invoke)(animation);}active_guest_call_boundary=call.previous;view_animation=context->previous;
     if(failed){char failure[sizeof(status)];memcpy(failure,status,sizeof(failure));view_animation_free(context);stop("UIView animation failed",failure);}view_animation_submit(context,selector,completion);
 }
@@ -922,9 +1037,9 @@ static void view_animation_setting(Word cls,const char *selector,Word value) {
 static void view_animation_selector(Word cls,const char *selector,const char *value) { if(!view_animation || !view_animation->legacy)return;if(!strcmp(selector,"setAnimationWillStartSelector:"))view_animation->started=value;else view_animation->stopped=value; }
 static Word view_animations_state(void) { return view_animations_enabled; }
 static void view_without_animation(Word cls,const char *selector,Word value) {
-    unsigned previous=view_animations_enabled;struct ViewAnimation *previous_animation=view_animation;view_animations_enabled=0;view_animation=NULL;struct GuestCallBoundary call={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);if(!failed && value){struct Block_layout *block=(void *)value;((void (*)(Word))block->invoke)(value);}active_guest_call_boundary=call.previous;view_animations_enabled=previous;view_animation=previous_animation;if(failed)stop("UIView animation block failed",selector);
+    unsigned previous=view_animations_enabled;struct ViewAnimation *previous_animation=view_animation;view_animations_enabled=0;view_animation=NULL;GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;int failed=setjmp(call.environment);if(!failed && value){struct Block_layout *block=(void *)value;((void (*)(Word))block->invoke)(value);}active_guest_call_boundary=call.previous;view_animations_enabled=previous;view_animation=previous_animation;if(failed)stop("UIView animation block failed",selector);
 }
-JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_completeAnimation)(JNIEnv *env,jobject activity,jlong value,jboolean completed) {
+JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_completeAnimation)(JNIEnv *env,jobject host_instance,jlong value,jboolean completed) {
     may_unwind=1;
     snprintf(stage,sizeof(stage),"UIView animation completion");
     int failed=setjmp(boundary);
@@ -974,19 +1089,19 @@ struct LayoutConstraint { Word isa,first,second,owner,identifier; intptr_t attri
 static Word constraint_create(Word cls,const char *selector,Word first,intptr_t attribute,intptr_t relation,Word second,intptr_t other,double multiplier,double constant) {
     if (!first || attribute<1 || attribute>20 || (second && (other<1 || other>20)) || relation < -1 || relation>1 || !isfinite(multiplier) || !isfinite(constant) ||
         (!second && attribute!=7 && attribute!=8)) stop("Invalid layout constraint",selector);
-    if (attribute==11 || attribute==12 || (second && (other==11 || other==12))) stop("Baseline layout is not yet supported",selector);
-    if (relation && (second || (attribute!=7 && attribute!=8))) stop("Unsupported inequality between layout items",selector);
     struct LayoutConstraint *constraint=(void *)host_allocate(cls);
     *constraint=(struct LayoutConstraint){.isa=cls,.first=first,.second=second,.attribute=attribute,.other_attribute=second ? other : 0,.relation=relation,.multiplier=multiplier,.constant=constant,.priority=1000};
     return (Word)constraint;
 }
 static Word layout_root(Word object) { while (view_state(object)->parent) object=view_state(object)->parent; return object; }
 static void view_layout_deliver(void *context) {
-    Word object=(Word)context; view_state(object)->layout_pending=0; view_layout_if_needed(object,"layoutIfNeeded");
+    Word object=(Word)context;view_state(object)->layout_pending=0;Word root=layout_root(object);
+    /* A detached subtree can acquire a new root before its queued work runs. */
+    if(root==object || !view_state(root)->layout_pending)view_layout_if_needed(root,"layoutIfNeeded");
 }
 static void view_request_layout(Word object,const char *selector) {
+    if(!object || !class_inherits(read_word(object),external_class("_OBJC_CLASS_$_UIView")))return;
     Word root=layout_root(object); struct ViewState *state=view_state(root);
-    if (!state->layout_managed && strcmp(selector,"setNeedsLayout") && strcmp(selector,"setNeedsUpdateConstraints")) return;
     state->needs_layout=1;
     view_state(object)->needs_layout=1;
     if (!state->layout_pending && !state->layout_running) { state->layout_pending=1; schedule_main_function(view_layout_deliver,(void *)root); }
@@ -1002,22 +1117,25 @@ static void view_add_constraint(Word object,const char *selector,Word value) {
     struct LayoutConstraint *constraint=(void *)value;
     if (!view_descendant(constraint->first,selector,object) || (constraint->second && !view_descendant(constraint->second,selector,object))) stop("Layout owner is not an ancestor",selector);
     if (constraint->active && constraint->owner==object) return;
+    Word held=sequence_item_reference(value,"retain");
     if (constraint->active) sequence_remove((void *)view_state(constraint->owner)->constraints,selector,value);
     struct ViewState *owner=view_state(object);
     if (!owner->constraints) owner->constraints=sequence_empty(external_class("_OBJC_CLASS_$_NSMutableArray"));
     sequence_add((void *)owner->constraints,selector,value); constraint->owner=object; constraint->active=1;
     view_state(layout_root(object))->layout_managed=1; view_request_layout(object,selector);
+    sequence_item_reference(held,"release");
 }
 static void view_remove_constraint(Word object,const char *selector,Word value) {
     struct ViewState *owner=view_state(object);
     if (!owner->constraints || !value || !sequence_contains((void *)owner->constraints,selector,value)) return;
+    Word held=sequence_item_reference(value,"retain");
     sequence_remove((void *)owner->constraints,selector,value); ((struct LayoutConstraint *)value)->active=0; ((struct LayoutConstraint *)value)->owner=0;
     view_request_layout(object,selector);
+    sequence_item_reference(held,"release");
 }
-static void view_constraints_batch(Word object,const char *selector,struct Sequence *constraints) {
-    if (!constraints) return;
-    int remove=!strcmp(selector,"removeConstraints:");
-    for (size_t i=0;i<constraints->count;++i) if (remove) view_remove_constraint(object,selector,constraints->items[i]); else view_add_constraint(object,selector,constraints->items[i]);
+static void view_constraints_batch(Word object,const char *selector,Word constraints) {
+    struct ArrayView values=array_view(constraints,selector);int remove=!strcmp(selector,"removeConstraints:");
+    for(size_t i=0;i<values.count;++i){Word value=array_view_at(&values,i,selector);if(remove)view_remove_constraint(object,selector,value);else view_add_constraint(object,selector,value);}
 }
 static void constraint_set_active(struct LayoutConstraint *constraint,const char *selector,Word active) {
     if (!constraint || !class_inherits(constraint->isa,external_class("_OBJC_CLASS_$_NSLayoutConstraint"))) stop("Invalid layout constraint",selector);
@@ -1025,8 +1143,9 @@ static void constraint_set_active(struct LayoutConstraint *constraint,const char
     if (active) view_add_constraint(constraint_common_owner(constraint),selector,(Word)constraint);
     else view_remove_constraint(constraint->owner,selector,(Word)constraint);
 }
-static void constraints_set_active(Word cls,const char *selector,struct Sequence *constraints) {
-    if (constraints) for (size_t i=0;i<constraints->count;++i) constraint_set_active((void *)constraints->items[i],selector,!strcmp(selector,"activateConstraints:"));
+static void constraints_set_active(Word cls,const char *selector,Word constraints) {
+    struct ArrayView view=array_view(constraints,selector);int active=!strcmp(selector,"activateConstraints:");
+    for(size_t i=0;i<view.count;++i)constraint_set_active((void *)array_view_at(&view,i,selector),selector,active);
 }
 static double constraint_constant(struct LayoutConstraint *constraint) { return constraint->constant; }
 static void constraint_set_constant(struct LayoutConstraint *constraint,const char *selector,double value) {
@@ -1076,7 +1195,7 @@ static void layout_attribute(double *row,struct Sequence *objects,Word object,in
     if (attribute==13) { attribute=1; offset=margins.y; } else if (attribute==14) { attribute=2; offset=-margins.height; }
     else if (attribute==15) { attribute=3; offset=margins.x; } else if (attribute==16) { attribute=4; offset=-margins.width; }
     else if (attribute==19) { attribute=9; offset=(margins.y-margins.height)*0.5; } else if (attribute==20) { attribute=10; offset=(margins.x-margins.width)*0.5; }
-    if (attribute==11 || attribute==12) { attribute=4; }
+    if (attribute==11 || attribute==12) { offset+=ui_view_baseline(object,attribute==12);attribute=3; }
     scene_attribute(row,index,attribute,factor); row[variables]-=offset*factor;
     if (attribute!=7 && attribute!=8) for (Word parent=view_state(object)->parent;parent;parent=view_state(parent)->parent) {
         size_t p=sequence_index(objects,"indexOfObjectIdenticalTo:",parent); if (p==INT64_MAX) break;
@@ -1091,43 +1210,77 @@ static int layout_priority_order(const void *a,const void *b) {
 static void layout_values(double *basis,double *values,unsigned variables) {
     for (unsigned i=variables;i>0;--i) { double *pivot=basis+(i-1)*(variables+1); values[i-1]=pivot[variables]; for (unsigned j=i;j<variables;++j) values[i-1]-=pivot[j]*values[j]; }
 }
+static void layout_visit_children(Word object,void (*visit)(Word)) {
+    struct Sequence *children=(void *)sequence_copy((void *)view_state(object)->children,"copy");
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
+    int failed=setjmp(call.environment);
+    if(!failed)for(size_t i=0;i<children->count;++i)if(view_state(children->items[i])->parent==object)visit(children->items[i]);
+    active_guest_call_boundary=call.previous;sequence_destroy(children);if(failed)propagate_guest_failure();
+}
 static void layout_prepare_callbacks(Word object) {
     struct ViewState *state=view_state(object); state->layout_notify|=state->needs_layout || state->needs_constraints; state->needs_layout=0;
     if (state->needs_constraints) { state->needs_constraints=0; Method update=find_implementation(object,"updateConstraints"); if (update) update(object,"updateConstraints",0,0,0,0); }
-    struct Sequence *children=(void *)state->children;
-    for (size_t i=0;i<children->count;++i) layout_prepare_callbacks(children->items[i]);
+    if(state->stack)ui_stack_prepare(object);
+    layout_visit_children(object,layout_prepare_callbacks);
 }
 static void layout_finish_callbacks(Word object) {
     struct ViewState *state=view_state(object);
     if (state->layout_notify) { state->layout_notify=0; Method layout=find_implementation(object,"layoutSubviews"); if (layout) layout(object,"layoutSubviews",0,0,0,0); }
-    struct Sequence *children=(void *)state->children;
-    for (size_t i=0;i<children->count;++i) layout_finish_callbacks(children->items[i]);
+    layout_visit_children(object,layout_finish_callbacks);
 }
-static void view_layout_if_needed(Word object,const char *selector) {
-    Word root=layout_root(object); struct ViewState *state=view_state(root);
-    if (state->layout_running || !state->needs_layout) return;
-    state->layout_running=1; state->layout_notify=1;
-    layout_prepare_callbacks(root);
-    Word controller=state->controller; Method lifecycle=controller ? find_implementation(controller,"viewWillLayoutSubviews") : NULL;
-    if (lifecycle) lifecycle(controller,"viewWillLayoutSubviews",0,0,0,0);
-    state->needs_layout=0;
-    struct Sequence *constraints=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray")),*objects=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));
+#include "layout_solver.inc"
+struct LayoutFittingWorkspace { struct Sequence *constraints,*objects;double *row,*values;struct LayoutRows system; };
+static void layout_fitting_release(void *pointer) { struct LayoutFittingWorkspace *w=pointer;free(w->row);free(w->values);free(w->system.rows);free(w->system.priorities);free(w->system.relations);sequence_destroy(w->constraints);sequence_destroy(w->objects);free(w); }
+static struct GuestSize view_fitting_size(Word object,const char *selector,struct GuestSize target,float horizontal,float vertical) {
+    if(!isfinite(target.width) || !isfinite(target.height) || !isfinite(horizontal) || !isfinite(vertical) || horizontal<=0 || horizontal>1000 || vertical<=0 || vertical>1000)stop("Invalid layout fitting target",selector);
+    struct LayoutFittingWorkspace *work=calloc(1,sizeof(*work));if(!work)stop("Allocation failed",selector);struct GuestSize result={0};
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary,.unwind_cleanup=layout_fitting_release,.unwind_state=work};active_guest_call_boundary=&call;int failed=setjmp(call.environment);
+    if(!failed){layout_prepare_callbacks(object);
+    struct Sequence *constraints=work->constraints=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray")),*objects=work->objects=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));
+    sequence_add(objects,selector,object);layout_collect(object,constraints,objects);if(objects->count>128)stop("Layout fitting component exceeds supported size",selector);
+    unsigned variables=objects->count*4;double *row=work->row=calloc(variables+1,sizeof(double)),*values=work->values=calloc(variables,sizeof(double));if(!row || !values)stop("Allocation failed",selector);
+    JNIEnv *env=attached_environment(selector);jclass type=host_class_local(env);jmethodID direction=(*env)->GetMethodID(env,type,"guestLayoutDirection","()I");(*env)->DeleteLocalRef(env,type);int rtl=host_call_int(env,direction)!=0;
+    for(unsigned pass=0;pass<3;++pass){struct LayoutRows *system=&work->system;system->variables=variables;layout_rows_value(system,row,0,0,0,1000);layout_rows_value(system,row,1,0,0,1000);layout_rows_value(system,row,2,fmax(0,target.width),0,horizontal);layout_rows_value(system,row,3,fmax(0,target.height),0,vertical);
+        for(size_t i=0;i<constraints->count;++i){struct LayoutConstraint *c=(void *)constraints->items[i];memset(row,0,(variables+1)*sizeof(double));row[variables]=c->constant;layout_attribute(row,objects,c->first,c->attribute,1,rtl,variables);layout_attribute(row,objects,c->second,c->other_attribute,-c->multiplier,rtl,variables);layout_rows_add(system,row,c->relation,c->priority);}
+        for(size_t i=0;i<objects->count;++i){struct ViewState *state=view_state(objects->items[i]);struct GuestSize size=pass && values[i*4+2]>0 ? ui_view_constrained_size(state->object,values[i*4+2]) : view_intrinsic_for_layout(state->object);double preferred[]={size.width,size.height},frame[]={state->frame.x,state->frame.y,state->frame.width,state->frame.height};
+            for(unsigned j=0;j<2;++j){layout_rows_value(system,row,i*4+j+2,0,1,1000);if(preferred[j]>=0 && (!state->translates || !i)){layout_rows_value(system,row,i*4+j+2,preferred[j],-1,state->hugging[j]);layout_rows_value(system,row,i*4+j+2,preferred[j],1,state->compression[j]);}}
+            if(i)for(unsigned j=0;j<4;++j)layout_rows_value(system,row,i*4+j,frame[j],0,state->translates ? 1000 : 1);
+        }
+        int solved=layout_rows_solve(system,values);free(system->rows);free(system->priorities);free(system->relations);memset(system,0,sizeof(*system));if(!solved)stop("Unsatisfiable layout fitting constraints",selector);
+        result=(struct GuestSize){fmax(0,values[2]),fmax(0,values[3])};
+    }
+    }
+    active_guest_call_boundary=call.previous;layout_fitting_release(work);if(failed)propagate_guest_failure();return result;
+}
+static struct GuestSize view_fitting_plain(Word object,const char *selector,struct GuestSize target) { return view_fitting_size(object,selector,target,50,50); }
+struct LayoutWorkspace {
+    struct Sequence *constraints,*objects;
+    double *basis,*required,*row,*values,*lower,*upper;
+    struct GuestSize *intrinsic;
+};
+static void layout_solve(Word root,const char *selector,struct LayoutWorkspace *work) {
+    struct ViewState *state=view_state(root);
+    struct Sequence *constraints=work->constraints=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray")),*objects=work->objects=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));
     sequence_add(objects,selector,root); layout_collect(root,constraints,objects);
     if (objects->count>128) stop("Layout component exceeds supported size",selector);
     unsigned variables=objects->count*4; size_t cells=(size_t)variables*(variables+1);
-    double *basis=calloc(cells,sizeof(double)),*required=calloc(cells,sizeof(double)),*row=calloc(variables+1,sizeof(double)),*values=calloc(variables,sizeof(double));
-    double *lower=malloc(variables*sizeof(double)),*upper=malloc(variables*sizeof(double));
-    struct GuestSize *intrinsic=malloc(objects->count*sizeof(*intrinsic)); const char *failure=NULL;
+    double *basis=work->basis=calloc(cells,sizeof(double)),*required=work->required=calloc(cells,sizeof(double)),*row=work->row=calloc(variables+1,sizeof(double)),*values=work->values=calloc(variables,sizeof(double));
+    double *lower=work->lower=malloc(variables*sizeof(double)),*upper=work->upper=malloc(variables*sizeof(double));
+    struct GuestSize *intrinsic=work->intrinsic=malloc(objects->count*sizeof(*intrinsic)); const char *failure=NULL;
     if (!basis || !required || !row || !values || !lower || !upper || !intrinsic) { failure="Layout allocation failed"; goto cleanup; }
     for (size_t i=0;i<objects->count;++i) intrinsic[i]=view_intrinsic_for_layout(objects->items[i]);
 #define INSERT_LAYOUT_ROW(storage,mandatory) do { if (!layout_equation(storage,variables,row,mandatory)) { failure="Inconsistent required layout equation"; goto cleanup; } } while (0)
     for (unsigned i=0;i<variables;++i) { lower[i]=-INFINITY; upper[i]=INFINITY; }
     JNIEnv *env=attached_environment(selector); static jmethodID direction;
-    if (!direction) { jclass cls=(*env)->GetObjectClass(env,activity); direction=(*env)->GetMethodID(env,cls,"guestLayoutDirection","()I"); (*env)->DeleteLocalRef(env,cls); }
-    int rtl=(*env)->CallIntMethod(env,activity,direction)!=0;
+    if (!direction) { jclass cls=host_class_local(env); direction=(*env)->GetMethodID(env,cls,"guestLayoutDirection","()I"); (*env)->DeleteLocalRef(env,cls); }
+    int rtl=host_call_int(env,direction)!=0;
     double fixed[]={0,0,state->bounds.width,state->bounds.height};
     int self_sizing=0;
     for (size_t i=0;i<constraints->count;++i) { struct LayoutConstraint *constraint=(void *)constraints->items[i]; self_sizing|=constraint->first==root && !constraint->second; }
+    int extended=0;
+    for(size_t i=0;i<objects->count;++i){struct ViewState *v=view_state(objects->items[i]);extended|=v->stack!=NULL || v->content_priorities;}
+    for(size_t i=0;i<constraints->count;++i){struct LayoutConstraint *c=(void *)constraints->items[i];extended|=c->relation && (c->second || c->priority<1000);}
+    if(extended){if(!layout_extended(constraints,objects,values,rtl,self_sizing)){failure="Unsatisfiable layout constraints";goto cleanup;}goto publish_layout;}
     for (unsigned i=0;i<(self_sizing ? 2U : 4U);++i) { memset(row,0,(variables+1)*sizeof(double)); row[i]=1; row[variables]=fixed[i]; INSERT_LAYOUT_ROW(required,1); }
     qsort(constraints->items,constraints->count,sizeof(Word),layout_priority_order);
     for (size_t i=0;i<constraints->count;++i) {
@@ -1165,6 +1318,10 @@ static void view_layout_if_needed(Word object,const char *selector) {
         }
         if (!violated) break; if (pass==variables) { failure="Required layout bounds cannot be satisfied"; goto cleanup; }
     }
+publish_layout:
+#if I2A_DEVELOPMENT
+    if(extended && business_labels_requested){for(size_t i=0;i<objects->count;++i)LOG("[DIAG-layout] class=%s token=%p translates=%u frame=%g,%g,%g,%g",class_name(read_word(objects->items[i])),(void *)objects->items[i],view_state(objects->items[i])->translates,values[i*4],values[i*4+1],values[i*4+2],values[i*4+3]);}
+#endif
     if (self_sizing) {
         double width=state->bounds.width,height=state->bounds.height;
         state->frame.width=state->bounds.width=fmax(0,values[2]); state->frame.height=state->bounds.height=fmax(0,values[3]); view_resize_children(state,width,height);
@@ -1177,13 +1334,32 @@ static void view_layout_if_needed(Word object,const char *selector) {
     }
 cleanup:
 #undef INSERT_LAYOUT_ROW
-    free(basis); free(required); free(row); free(values); free(lower); free(upper); free(intrinsic);
-    free(constraints->items); free(constraints); free(objects->items); free(objects);
-    if (failure) { state->layout_running=0; stop(failure,selector); }
-    layout_finish_callbacks(root);
-    lifecycle=controller ? find_implementation(controller,"viewDidLayoutSubviews") : NULL; if (lifecycle) lifecycle(controller,"viewDidLayoutSubviews",0,0,0,0);
-    view_sync_subtree(root); state->layout_running=0;
-    if (state->needs_layout) view_request_layout(root,selector);
+    if(failure)stop(failure,selector);
+}
+static void view_layout_if_needed(Word object,const char *selector) {
+    if(!object || !class_inherits(read_word(object),external_class("_OBJC_CLASS_$_UIView")))return;
+    Word root=layout_root(object);struct ViewState *state=view_state(root);
+    if(state->layout_running || !state->needs_layout)return;
+    struct LayoutWorkspace *work=calloc(1,sizeof(*work));if(!work)stop("Allocation failed",selector);
+    state->layout_running=1;state->layout_notify=1;
+    GUEST_CALL_BOUNDARY(call)={.previous=active_guest_call_boundary};active_guest_call_boundary=&call;
+    int failed=setjmp(call.environment);
+    if(!failed){
+        layout_prepare_callbacks(root);
+        Word controller=state->controller;Method lifecycle=controller ? find_implementation(controller,"viewWillLayoutSubviews") : NULL;
+        if(lifecycle)lifecycle(controller,"viewWillLayoutSubviews",0,0,0,0);
+        layout_solve(root,selector,work);
+        layout_finish_callbacks(root);
+        lifecycle=controller ? find_implementation(controller,"viewDidLayoutSubviews") : NULL;
+        if(lifecycle)lifecycle(controller,"viewDidLayoutSubviews",0,0,0,0);
+        view_sync_subtree(root);
+    }
+    active_guest_call_boundary=call.previous;
+    free(work->basis);free(work->required);free(work->row);free(work->values);free(work->lower);free(work->upper);free(work->intrinsic);
+    sequence_destroy(work->constraints);sequence_destroy(work->objects);free(work);state->layout_running=0;
+    if(failed)propagate_guest_failure();
+    /* Requests raised by update/layout callbacks survive this pass and coalesce into the next. */
+    if(state->needs_layout)view_request_layout(root,selector);
 }
 static void view_set_translates(Word object,const char *selector,Word value) { struct ViewState *state=view_state(object); if (state->translates==!!value) return; state->translates=value!=0; view_request_layout(object,selector); }
 static Word view_get_translates(Word object) { return view_state(object)->translates; }
@@ -1260,8 +1436,8 @@ static Word constraint_visual_format(Word cls,const char *selector,Word format,W
     visual_skip(&layout);
     if (layout.cursor[0]=='H' && layout.cursor[1]==':') layout.cursor+=2;
     else if (layout.cursor[0]=='V' && layout.cursor[1]==':') { layout.vertical=1; layout.cursor+=2; }
-    JNIEnv *env=attached_environment(selector); jclass type=(*env)->GetObjectClass(env,activity); jmethodID direction=(*env)->GetMethodID(env,type,"guestLayoutDirection","()I");
-    layout.rtl=!layout.vertical && (mode==0x20000 || (!mode && (*env)->CallIntMethod(env,activity,direction)!=0)); (*env)->DeleteLocalRef(env,type);
+    JNIEnv *env=attached_environment(selector); jclass type=host_class_local(env); jmethodID direction=(*env)->GetMethodID(env,type,"guestLayoutDirection","()I");
+    layout.rtl=!layout.vertical && (mode==0x20000 || (!mode && host_call_int(env,direction)!=0)); (*env)->DeleteLocalRef(env,type);
     Word previous=visual_item(&layout); int leading=layout.vertical ? 3 : layout.rtl ? 2 : 1,trailing=layout.vertical ? 4 : layout.rtl ? 1 : 2;
     visual_skip(&layout);
     while (*layout.cursor) {
@@ -1283,7 +1459,7 @@ static Word constraint_visual_format(Word cls,const char *selector,Word format,W
     }
     if (layout.items->count>1) for (unsigned attribute=1;attribute<=10;++attribute) if (align&(1U<<attribute))
         for (size_t i=1;i<layout.items->count;++i) visual_constraint(&layout,layout.items->items[i],attribute,0,layout.items->items[0],attribute,0,1000);
-    free(layout.items->items); free(layout.items); return (Word)layout.constraints;
+    sequence_destroy(layout.items); return (Word)layout.constraints;
 }
 static void scene_graph_attribute(double *row,plist_t views,int node,int attribute,double factor){
     if(node<0)return;unsigned count=plist_array_get_size(views);if((unsigned)node>=count)stop("Invalid archived layout item","Storyboard");scene_attribute(row,node,attribute,factor);
@@ -1344,6 +1520,7 @@ static void load_storyboard_view(Word controller,Word graph) {
         for (unsigned j=0;j<4;++j) { rgba[j]=0; if (background) plist_get_real_val(plist_array_get_item(background,j),rgba+j); }
         ui_view_load_content(objects[i],string_bytes(state->image_name,"Storyboard image"),background ? rgba : NULL);
         if(class_inherits(cls,external_class("_OBJC_CLASS_$_UILabel")))ui_view_load_label(objects[i],node);
+        if(class_inherits(cls,external_class("_OBJC_CLASS_$_UIProgressView")))ui_view_load_progress(objects[i],node);
         int parent=(int)scene_number(node,"parent",-1);
         if (parent>=0) {
             if ((unsigned)parent>=i) stop("Invalid archived view hierarchy","Storyboard");
@@ -1357,6 +1534,7 @@ static void load_storyboard_view(Word controller,Word graph) {
 static void application_activate(void *unused) { application_lifecycle_start(); }
 static void ui_application_start(Word principal,Word delegate_name){
     application.isa=external_class("_OBJC_CLASS_$_UIApplication");application_object=(Word)&application;
+    scene_read_manifest();
     if(principal){
         Word cls=class_from_string(principal);if(!cls || !class_inherits(cls,application.isa))stop("Invalid application principal","UIApplicationMain");
         application_object=host_allocate(cls);Method initializer=find_implementation(application_object,"init");
@@ -1366,7 +1544,7 @@ static void ui_application_start(Word principal,Word delegate_name){
     }
     if(delegate_name){Word cls=class_from_string(delegate_name);if(!cls)stop("Unknown application delegate","UIApplicationMain");app_delegate=new_object(cls);}
     Word managed=0;
-    if(*GUEST_MAIN_STORYBOARD){
+    if(*GUEST_MAIN_STORYBOARD && !map_get((void *)bundle_info(),"Scene manifest",copy_string("UIApplicationSceneManifest"))){
         Word controller=storyboard_startup(copy_string(GUEST_MAIN_STORYBOARD));
         if(controller){
             main_window.isa=external_class("_OBJC_CLASS_$_UIWindow");managed=(Word)&main_window;
@@ -1376,6 +1554,7 @@ static void ui_application_start(Word principal,Word delegate_name){
     }
     const char *callbacks[]={"application:willFinishLaunchingWithOptions:","application:didFinishLaunchingWithOptions:"};
     for(unsigned i=0;i<COUNT(callbacks);++i){Method callback=find_implementation(app_delegate,callbacks[i]);if(callback){Word result=callback(app_delegate,callbacks[i],application_object,0,0,0);LOG("Application launch callback %s returned %u",callbacks[i],(unsigned)(result&255));}}
+    ui_scene_connect();
     window_lifecycle_ready=1;platform_notification("UIApplicationDidFinishLaunchingNotification",application_object,0);
     if(managed && key_window==managed)window_make_visible(managed,"Main storyboard presentation");
     for(struct ViewState *state=view_states;state;state=state->next)if(!state->hidden && class_inherits(read_word(state->object),external_class("_OBJC_CLASS_$_UIWindow")))window_schedule_presentation(state->object);
@@ -1429,10 +1608,10 @@ static void ui_view_composition_sync(Word object) {
     float *copy=count ? realloc(view->composition_clips,count*12*sizeof(float)) : NULL;if(count && !copy)stop("Allocation failed","View clipping");if(!count)free(view->composition_clips);else memcpy(copy,clips,count*12*sizeof(float));view->composition_clips=copy;view->composition_clip_count=count;
     Word *owner_copy=count ? realloc(view->composition_clip_owners,count*sizeof(Word)) : NULL;if(count && !owner_copy)stop("Allocation failed","View clip owners");if(!count)free(view->composition_clip_owners);else memcpy(owner_copy,clip_owners,count*sizeof(Word));view->composition_clip_owners=owner_copy;
     view->composition_synced=1;view->composition_owner=host;memcpy(view->presentation,values,sizeof(values));
-    JNIEnv *env=attached_environment("View composition");static jmethodID method;if(!method){jclass cls=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,cls,"syncGuestComposition","(JJZ[F[F[J)V");(*env)->DeleteLocalRef(env,cls);}
+    JNIEnv *env=attached_environment("View composition");static jmethodID method;if(!method){jclass cls=host_class_local(env);method=(*env)->GetMethodID(env,cls,"syncGuestComposition","(JJZ[F[F[J)V");(*env)->DeleteLocalRef(env,cls);}
     jfloatArray presentation=(*env)->NewFloatArray(env,VIEW_PRESENTATION_FIELDS),bounds=count ? (*env)->NewFloatArray(env,count*12) : NULL;(*env)->SetFloatArrayRegion(env,presentation,0,VIEW_PRESENTATION_FIELDS,values);if(bounds)(*env)->SetFloatArrayRegion(env,bounds,0,count*12,clips);
     jlongArray owners=count ? (*env)->NewLongArray(env,count) : NULL;if(owners)(*env)->SetLongArrayRegion(env,owners,0,count,(const jlong *)clip_owners);
-    (*env)->CallVoidMethod(env,activity,method,(jlong)object,(jlong)host,(jboolean)raw,presentation,bounds,owners);(*env)->DeleteLocalRef(env,presentation);if(bounds)(*env)->DeleteLocalRef(env,bounds);if(owners)(*env)->DeleteLocalRef(env,owners);if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android view composition failed","UIView");}
+    host_call_void(env,method,(jlong)object,(jlong)host,(jboolean)raw,presentation,bounds,owners);(*env)->DeleteLocalRef(env,presentation);if(bounds)(*env)->DeleteLocalRef(env,bounds);if(owners)(*env)->DeleteLocalRef(env,owners);if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android view composition failed","UIView");}
 }
 static jbyteArray ui_layer_image_bytes(JNIEnv *env,Word image) {
     if(!image)return NULL;struct HostObject *data=(void *)image_png((void *)image);
@@ -1447,18 +1626,23 @@ static void ui_layer_publish(Word object) {
     struct Sequence *colors=(void *)layer->colors,*locations=(void *)layer->locations;double scale=screen_scale();float metrics[]={(float)(layer->border_width*scale),(float)(view->corner*scale),(float)layer->start.x,(float)layer->start.y,(float)layer->end.x,(float)layer->end.y,(float)layer->contents_rect.x,(float)layer->contents_rect.y,(float)layer->contents_rect.width,(float)layer->contents_rect.height,(float)(scale/fmax(1e-6,layer_metric(object,"contentsScale"))),(float)(pattern ? scale/ui_image_scale(pattern) : 1),(float)(pattern ? ui_color_opacity(background) : 1)};
     const char *gravities[]={"resize","resizeAspect","resizeAspectFill","center","top","bottom","left","right","topLeft","topRight","bottomLeft","bottomRight"};unsigned gravity=0;if(layer->gravity)for(unsigned i=0;i<COUNT(gravities);++i)if(!strcmp(gravities[i],string_bytes(layer->gravity,"contentsGravity")))gravity=i;
     jint options[]={(jint)label_argb(background,0),(jint)label_argb(layer->border,0xff000000),(jint)gravity,(jint)(background || layer->background_set)};JNIEnv *env=attached_environment("CALayer composition");static jmethodID method;
-    if(!method){jclass cls=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,cls,"syncGuestLayer","(JJZZ[F[I[I[F[BZ[B)V");(*env)->DeleteLocalRef(env,cls);}
+    if(!method){jclass cls=host_class_local(env);method=(*env)->GetMethodID(env,cls,"syncGuestLayer","(JJZZ[F[I[I[F[BZ[B)V");(*env)->DeleteLocalRef(env,cls);}
     jfloatArray m=(*env)->NewFloatArray(env,COUNT(metrics)),stops=locations && locations->count ? (*env)->NewFloatArray(env,locations->count) : NULL;jintArray o=(*env)->NewIntArray(env,COUNT(options)),palette=colors && colors->count ? (*env)->NewIntArray(env,colors->count) : NULL;
     (*env)->SetFloatArrayRegion(env,m,0,COUNT(metrics),metrics);(*env)->SetIntArrayRegion(env,o,0,COUNT(options),options);
     if(palette)for(size_t i=0;i<colors->count;++i){jint color=label_argb(colors->items[i],0);(*env)->SetIntArrayRegion(env,palette,i,1,&color);}if(stops)for(size_t i=0;i<locations->count;++i){jfloat value=numeric_double((void *)locations->items[i]);(*env)->SetFloatArrayRegion(env,stops,i,1,&value);}
     unsigned replace=!layer->published || layer->contents!=layer->synced_contents,replace_pattern=!layer->published || pattern!=layer->synced_pattern;
     jbyteArray bytes=replace ? ui_layer_image_bytes(env,layer->contents) : NULL,pattern_bytes=replace_pattern ? ui_layer_image_bytes(env,pattern) : NULL;
-    Word container=view_container(owner ? owner : layer_owner(object)),host=container ? view_state(container)->host_container : 0;(*env)->CallVoidMethod(env,activity,method,(jlong)token,(jlong)host,(jboolean)!owner,(jboolean)replace,m,o,palette,stops,bytes,(jboolean)replace_pattern,pattern_bytes);
+    Word container=view_container(owner ? owner : layer_owner(object)),host=container ? view_state(container)->host_container : 0;host_call_void(env,method,(jlong)token,(jlong)host,(jboolean)!owner,(jboolean)replace,m,o,palette,stops,bytes,(jboolean)replace_pattern,pattern_bytes);
     (*env)->DeleteLocalRef(env,m);(*env)->DeleteLocalRef(env,o);if(palette)(*env)->DeleteLocalRef(env,palette);if(stops)(*env)->DeleteLocalRef(env,stops);if(bytes)(*env)->DeleteLocalRef(env,bytes);if(pattern_bytes)(*env)->DeleteLocalRef(env,pattern_bytes);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);stop("Android layer drawing failed","CALayer");}layer->dirty=0;layer->synced_background=background;layer->synced_contents=layer->contents;layer->synced_pattern=pattern;layer->published=1;
 }
 static void ui_layer_sync_tree(Word object) {
-    struct ViewState *view=view_state(object);if(!view->view)ui_view_composition_sync(object);ui_layer_publish(object);
+    struct ViewState *view=view_state(object);
+    if(!view->view && view->parent){
+        Word parent_host=__atomic_load_n(&view_state(view->parent)->render_host,__ATOMIC_ACQUIRE);
+        __atomic_store_n(&view->render_host,parent_host,__ATOMIC_RELEASE);
+    }
+    if(!view->view)ui_view_composition_sync(object);ui_layer_publish(object);
     struct Sequence *children=(void *)view->children;for(size_t i=0;i<children->count;++i)if(!view_state(children->items[i])->view)ui_layer_sync_tree(children->items[i]);
 }
 static void layer_collect_order(Word object,struct Sequence *order) {
@@ -1524,7 +1708,13 @@ static Method views_method(Word object,const char *selector,const char *receiver
         return NULL;
     }
     if (navigation) {
+        if (!strcmp(selector,"interactivePopGestureRecognizer")) return (Method)navigation_interactive_pop;
         if (!strcmp(selector,"navigationBar")) return (Method)controller_navigation_bar;
+        if (!strcmp(selector,"delegate")) return (Method)navigation_get_delegate;
+        if (!strcmp(selector,"setDelegate:")) return (Method)navigation_set_delegate;
+        if (!strcmp(selector,"isNavigationBarHidden") || !strcmp(selector,"navigationBarHidden")) return (Method)navigation_bar_hidden;
+        if (!strcmp(selector,"setNavigationBarHidden:")) return (Method)navigation_set_bar_hidden_plain;
+        if (!strcmp(selector,"setNavigationBarHidden:animated:")) return (Method)navigation_set_bar_hidden;
         if (!strcmp(selector,"pushViewController:animated:")) return (Method)navigation_push;
         if (!strcmp(selector,"popViewControllerAnimated:")) return (Method)navigation_pop;
         if (!strcmp(selector,"viewControllers")) return (Method)view_subviews;
@@ -1606,6 +1796,8 @@ static Method views_method(Word object,const char *selector,const char *receiver
     if(!strcmp(selector,"intrinsicContentSize"))return (Method)ui_view_intrinsic_size;
     if(!strcmp(selector,"invalidateIntrinsicContentSize"))return (Method)view_invalidate_intrinsic;
     if(!strcmp(selector,"sizeThatFits:"))return (Method)view_size_that_fits;
+    if(!strcmp(selector,"systemLayoutSizeFittingSize:"))return (Method)view_fitting_plain;
+    if(!strcmp(selector,"systemLayoutSizeFittingSize:withHorizontalFittingPriority:verticalFittingPriority:"))return (Method)view_fitting_size;
     if(!strcmp(selector,"sizeToFit"))return (Method)view_size_to_fit;
     if (!strcmp(selector,"drawRect:") && !class_inherits(cls,external_class("_OBJC_CLASS_$_UILabel"))) return (Method)view_draw_rect;
     if (!strcmp(selector,"setNeedsDisplay")) return (Method)ui_view_request_display;

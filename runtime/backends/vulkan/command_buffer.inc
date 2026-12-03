@@ -1,7 +1,6 @@
-/* Vulkan submissions, actual fence completion and original Metal blocks.
- * Texture layout changes are published only when their command is submitted. */
+/* Publish texture layouts only when their command is submitted. */
 #define VKD(name) ({ static PFN_##name cached; PFN_##name fn=__atomic_load_n(&cached,__ATOMIC_ACQUIRE); if (!fn) { fn=(PFN_##name)vulkan.get_device_proc(vulkan.device,#name); __atomic_store_n(&cached,fn,__ATOMIC_RELEASE); } fn; })
-struct MetalCommandTexture { struct MetalTexture *texture; VkImageLayout initial,layout; VkAccessFlags initial_access; VkPipelineStageFlags initial_stages,read_stages; unsigned layout_used,layout_changed; struct MetalCommandTexture *next,*hash_next; };
+struct MetalCommandTexture { struct MetalTexture *texture; VkImageLayout initial,layout,saved_layout; VkAccessFlags initial_access; VkPipelineStageFlags initial_stages,read_stages,saved_read_stages; unsigned layout_used,layout_changed; struct MetalCommandTexture *next,*hash_next,*batch_locked_next; };
 static VkPipelineStageFlags metal_image_stages(VkImageLayout layout) {
     switch(layout) {
         case VK_IMAGE_LAYOUT_UNDEFINED:return VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
@@ -69,8 +68,7 @@ static struct MetalCommandTexture *metal_command_texture(struct MetalCommand *co
     size_t bucket=metal_command_resource_hash((Word)texture,COUNT(command->texture_buckets));
     for(struct MetalCommandTexture *use=command->texture_buckets[bucket];use;use=use->hash_next)
         if(use->texture==texture)return use;
-    /* Keep address order for submission locks; repeated recording lookups use
-     * the command-local index instead of walking the ordered journal again. */
+    /* Keep journals in address order for submission locks. */
     struct MetalCommandTexture **slot=&command->textures;
     while (*slot && (Word)(*slot)->texture<(Word)texture) slot=&(*slot)->next;
     struct MetalCommandTexture *use=calloc(1,sizeof(*use));
@@ -110,6 +108,7 @@ static int metal_command_handlers(struct MetalCommand *command,struct MetalComma
     }
     return failed;
 }
+#include "command_probe.inc"
 static void metal_command_complete(void *context) {
     struct MetalCommand *command=context;
     struct MetalQueue *queue=(void *)command->object.content[0];
@@ -117,13 +116,26 @@ static void metal_command_complete(void *context) {
     unsigned failed=0,retire_safe=1;
     if (metal_command_status(&command->object)==3) {
         failed|=metal_command_handlers(command,command->scheduled); command->scheduled=NULL;
-        VkResult result=VKD(vkWaitForFences)(vulkan.device,1,&command->fence,VK_TRUE,UINT64_MAX);
+        VkResult result;
+        if (command->completion_value) {
+            VkSemaphoreWaitInfo wait={.sType=VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                .semaphoreCount=1,.pSemaphores=&vulkan.completion_timeline,.pValues=&command->completion_value};
+            result=STARTUP_STALL_CALL("GPU timeline completion",command,vulkan.wait_semaphores(vulkan.device,&wait,UINT64_MAX));
+#if I2A_DEVELOPMENT
+            if (command->completion_probe) result=metal_batch_probe_complete(command,result);
+#endif
+        } else result=STARTUP_STALL_CALL("GPU fence completion",command,VKD(vkWaitForFences)(vulkan.device,1,&command->fence,VK_TRUE,UINT64_MAX));
         if (result==VK_SUCCESS) {metal_gpu_time_complete(command);metal_diagnostic_command_complete(command);}
         if (result!=VK_SUCCESS) {
             metal_diagnostic_present_complete(command,0,0);
             retire_safe=result==VK_ERROR_DEVICE_LOST;
             char detail[128]; snprintf(detail,sizeof(detail),"Vulkan command fence failed: %d",result);
             metal_error(&command->error,"MTLCommandBufferErrorDomain",1,detail);
+        }
+        /* Clear borrowed upload fences before resetting the pool or running callbacks. */
+        if (retire_safe && command->joined_upload) {
+            metal_upload_complete_joined(command->joined_upload,command->fence);
+            command->joined_upload=NULL;
         }
         __atomic_store_n(&command->object.content[1],result==VK_SUCCESS ? 4 : 5,__ATOMIC_RELEASE);
     } else {
@@ -137,11 +149,19 @@ static void metal_command_complete(void *context) {
     if (retire_safe) {
         struct MetalCommandPool *pool=command->pool_owner;
         pthread_mutex_lock(&pool->mutex);
-        /* The owning pool keeps these immutable handles. Its reset happens only
-         * after the real fence and original completion callbacks have finished. */
         command->command=VK_NULL_HANDLE;
         command->prologue=VK_NULL_HANDLE;
-        VkResult reset=VKD(vkResetCommandPool)(vulkan.device,pool->native,0);
+        VkResult reset;
+        const char *reset_operation;
+        if (metal_command_status(&command->object)==4) {
+            /* Begin resets command buffers from RESET_COMMAND_BUFFER pools; reset the fence explicitly. */
+            reset_operation="vkResetFences";
+            reset=command->fence ? VKD(vkResetFences)(vulkan.device,1,&pool->fence) : VK_SUCCESS;
+        } else {
+            /* An unsuccessful submit can leave a buffer in the recording state. */
+            reset_operation="vkResetCommandPool";
+            reset=VKD(vkResetCommandPool)(vulkan.device,pool->native,0);
+        }
         pthread_mutex_unlock(&pool->mutex);
         metal_render_cleanup(command);metal_compute_cleanup(command);
         struct MetalCommandTexture *use=command->textures;
@@ -150,14 +170,13 @@ static void metal_command_complete(void *context) {
         memset(command->texture_buckets,0,sizeof(command->texture_buckets));
         metal_command_release_resources(command);
         metal_snapshot_cleanup(command);
-        /* Do not publish the recording pool until its previous ownership set is
-         * empty; another recording thread may acquire it immediately. */
+        /* Clear all previous ownership before publishing the pool for reuse. */
         command->pool_owner=NULL;
         if(reset==VK_SUCCESS)metal_pool_return(queue,pool);
         else {
             metal_pool_destroy(queue,pool);
-            char detail[80];snprintf(detail,sizeof(detail),"vkResetCommandPool result=%d",reset);
-            record_failure("Vulkan command pool reset failed",detail);
+            char detail[96];snprintf(detail,sizeof(detail),"%s result=%d",reset_operation,reset);
+            record_failure("Vulkan command pool retirement failed",detail);
         }
         command->fence=VK_NULL_HANDLE;
     } else LOG("Vulkan ownership remains pinned: command fence did not establish safe retirement");
@@ -173,36 +192,26 @@ static void metal_command_complete(void *context) {
     if(retire_safe)metal_object_release((Word)command);
 }
 static int metal_command_texture_barrier(const struct MetalCommandTexture *use) {
-    /* Writes transition out of SHADER_READ_ONLY; that transition already makes
-     * them visible to later shader reads on this queue. Read-after-read needs
-     * neither another layout transition nor a full pipeline dependency. */
+    /* A transition out of SHADER_READ_ONLY orders later reads; repeated reads need no barrier. */
     return use->layout_used && !(use->texture->layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
         use->initial==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && use->initial_access==VK_ACCESS_SHADER_READ_BIT &&
         !(use->initial_stages&~use->texture->read_stages));
 }
-static void metal_command_submit(struct MetalCommand *command) {
-    uint64_t diagnostic_commit=render_diagnostic_clock();
-    pthread_mutex_lock(&command->mutex);
-    metal_command_record_presentation(command);
-
+/* Caller owns the command and every layout-used texture in its journal. */
+static VkResult metal_command_prepare_locked(struct MetalCommand *command) {
     unsigned needs_prologue=0;
-    for (struct MetalCommandTexture *use=command->textures;use;use=use->next) if(use->layout_used) {
-        pthread_mutex_lock(&use->texture->mutex);
-        needs_prologue|=metal_command_texture_barrier(use);
-    }
-     
-    VkResult result=metal_upload_flush();
-    if (result!=VK_SUCCESS) {
-        char detail[80];snprintf(detail,sizeof(detail),"Vulkan upload flush result=%d",result);
-        record_failure("Vulkan upload batch submission failed",detail);
-    }
+    for (struct MetalCommandTexture *use=command->textures;use;use=use->next) needs_prologue|=metal_command_texture_barrier(use);
+    uint64_t diagnostic_phase=render_diagnostic_clock();
     pthread_mutex_lock(&command->pool_owner->mutex);
-    if (result==VK_SUCCESS) {
-        metal_diagnostic_command_end(command);
-        metal_gpu_time_end(command);
-        result=VKD(vkEndCommandBuffer)(command->command);
-    }
+#if I2A_DEVELOPMENT
+    metal_batch_probe_record(command);
+#endif
+    metal_diagnostic_command_end(command);
+    metal_gpu_time_end(command);
+    VkResult result=VKD(vkEndCommandBuffer)(command->command);
+    render_diagnostic_cost(RENDER_CPU_COMMIT_END,diagnostic_phase);
     if (result==VK_SUCCESS && needs_prologue) {
+        diagnostic_phase=render_diagnostic_clock();
         VkCommandBufferAllocateInfo allocate={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=command->pool_owner->native,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
         command->prologue=command->pool_owner->prologue;
         if (!command->prologue) result=VKD(vkAllocateCommandBuffers)(vulkan.device,&allocate,&command->prologue);
@@ -232,71 +241,142 @@ static void metal_command_submit(struct MetalCommand *command) {
             if(count)VKD(vkCmdPipelineBarrier)(command->prologue,sources,destinations,0,0,NULL,0,NULL,count,barriers);
             result=VKD(vkEndCommandBuffer)(command->prologue);
         }
+        render_diagnostic_cost(RENDER_CPU_COMMIT_PROLOGUE,diagnostic_phase);
     }
     pthread_mutex_unlock(&command->pool_owner->mutex);
-    VkFenceCreateInfo fence={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (result==VK_SUCCESS) {
-        command->fence=command->pool_owner->fence;
-        if (command->fence) result=VKD(vkResetFences)(vulkan.device,1,&command->fence);
-        else { result=VKD(vkCreateFence)(vulkan.device,&fence,NULL,&command->fence); if (result==VK_SUCCESS) command->pool_owner->fence=command->fence; }
-    }
-    VkResult presented=VK_SUCCESS;
-    if (result==VK_SUCCESS) {
-        VkCommandBuffer commands[2]={command->prologue,command->command};
-        VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=command->prologue ? 2 : 1,.pCommandBuffers=commands+(command->prologue ? 0 : 1)};
-        VkSemaphore signal=metal_drawable_signal(command);
-        if (signal) { submit.signalSemaphoreCount=1; submit.pSignalSemaphores=&signal; }
-        uint64_t diagnostic_lock=render_diagnostic_clock();
-        pthread_mutex_lock(&vulkan_mutex);
-        render_diagnostic_cost(8,diagnostic_lock);
-        uint64_t diagnostic_submit=render_diagnostic_clock();
-        result=VKD(vkQueueSubmit)(vulkan.queue,1,&submit,command->fence);
-        if (result==VK_SUCCESS) metal_diagnostic_submitted(command);
-        render_diagnostic_cost(4,diagnostic_submit);
-        if (result==VK_SUCCESS && command->drawable) {
-            presented=metal_drawable_present(command);
-            if (presented!=VK_SUCCESS && presented!=VK_SUBOPTIMAL_KHR) LOG("Vulkan presentation failed: %d",presented);
-        }
-        pthread_mutex_unlock(&vulkan_mutex);
-    }
-    if(presented!=VK_SUCCESS && presented!=VK_SUBOPTIMAL_KHR && presented!=VK_ERROR_OUT_OF_DATE_KHR && presented!=VK_ERROR_SURFACE_LOST_KHR) {
+    return result;
+}
+static void metal_command_publish_layout(struct MetalCommandTexture *use) {
+    VkPipelineStageFlags readers=use->read_stages;
+    if (!use->layout_changed && use->texture->layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && use->layout==use->texture->layout)
+        readers|=use->texture->read_stages;
+    use->texture->read_stages=readers;use->texture->layout=use->layout;
+}
+static void metal_command_report_present(VkResult presented) {
+    if (presented!=VK_SUCCESS && presented!=VK_SUBOPTIMAL_KHR && presented!=VK_ERROR_OUT_OF_DATE_KHR && presented!=VK_ERROR_SURFACE_LOST_KHR) {
         char detail[96];snprintf(detail,sizeof(detail),"vkQueuePresentKHR result=%d",presented);record_failure("Vulkan queue presentation failed",detail);
     }
-    for (struct MetalCommandTexture *use=command->textures;use;use=use->next) if(use->layout_used) {
-        if (result==VK_SUCCESS) {
-            VkPipelineStageFlags readers=use->read_stages;
-            if (!use->layout_changed && use->texture->layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && use->layout==use->texture->layout)
-                readers|=use->texture->read_stages;
-            use->texture->read_stages=readers;use->texture->layout=use->layout;
-        }
-        pthread_mutex_unlock(&use->texture->mutex);
-    }
+}
+static void metal_command_finish_submit_locked(struct MetalCommand *command,VkResult result) {
     if (result!=VK_SUCCESS) {
         char detail[160]; snprintf(detail,sizeof(detail),"Vulkan command submission failed: %d",result);
         metal_error(&command->error,"MTLCommandBufferErrorDomain",1,detail);
     }
     __atomic_store_n(&command->object.content[1],result==VK_SUCCESS ? 3 : 5,__ATOMIC_RELEASE);
-    pthread_cond_broadcast(&command->condition); pthread_mutex_unlock(&command->mutex);
+    pthread_cond_broadcast(&command->condition);pthread_mutex_unlock(&command->mutex);
     metal_completion_enqueue(metal_completion_queue,command,metal_command_complete);
+}
+static void metal_command_submit(struct MetalCommand *command) {
+    uint64_t diagnostic_commit=render_diagnostic_clock();
+    pthread_mutex_lock(&command->mutex);
+    metal_command_record_presentation(command);
+    for (struct MetalCommandTexture *use=command->textures;use;use=use->next) if (use->layout_used) pthread_mutex_lock(&use->texture->mutex);
+    render_diagnostic_cost(RENDER_CPU_COMMIT_SETUP,diagnostic_commit);
+    VkResult result=metal_command_prepare_locked(command);
+    uint64_t diagnostic_phase;
+    VkFenceCreateInfo fence={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (result==VK_SUCCESS) {
+        diagnostic_phase=render_diagnostic_clock();
+        command->fence=command->pool_owner->fence;
+        if (!command->fence) { result=VKD(vkCreateFence)(vulkan.device,&fence,NULL,&command->fence); if (result==VK_SUCCESS) command->pool_owner->fence=command->fence; }
+        render_diagnostic_cost(RENDER_CPU_COMMIT_FENCE,diagnostic_phase);
+    }
+    VkResult presented=VK_SUCCESS,upload_result=VK_SUCCESS;
+    if (result==VK_SUCCESS) {
+        diagnostic_phase=render_diagnostic_clock();
+        pthread_mutex_lock(&metal_uploads.mutex);
+        struct MetalUploadBatch *upload=metal_upload_seal_locked(&upload_result);
+        if (!upload) pthread_mutex_unlock(&metal_uploads.mutex);
+        render_diagnostic_cost(RENDER_CPU_COMMIT_UPLOAD,diagnostic_phase);
+        if (upload_result!=VK_SUCCESS) result=upload_result;
+        else {
+            /* Upload and guest work share submission order; guest completion fences remain independent. */
+            VkCommandBuffer commands[3];
+            unsigned count=0;
+            if (upload) commands[count++]=upload->command;
+            if (command->prologue) commands[count++]=command->prologue;
+            commands[count++]=command->command;
+            VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=count,.pCommandBuffers=commands};
+            VkSemaphore signal=metal_drawable_signal(command);
+            if (signal) { submit.signalSemaphoreCount=1; submit.pSignalSemaphores=&signal; }
+            uint64_t diagnostic_lock=render_diagnostic_clock();
+            pthread_mutex_lock(&vulkan_mutex);
+            render_diagnostic_cost(8,diagnostic_lock);
+#if I2A_DEVELOPMENT
+            uint64_t diagnostic_submit=render_diagnostic_clock();
+#endif
+            result=VKD(vkQueueSubmit)(vulkan.queue,1,&submit,command->fence);
+#if I2A_DEVELOPMENT
+            if (diagnostic_submit) {
+                uint64_t end=render_diagnostic_clock();
+                if (end>=diagnostic_submit) {
+                    command->diagnostic_submit_ns=end-diagnostic_submit;
+                    render_cpu_work[4]+=command->diagnostic_submit_ns;
+                    ++render_cpu_calls[4];
+                }
+            }
+#endif
+            if (upload && result==VK_SUCCESS) {
+                metal_upload_submitted_locked(upload,command->fence);
+                command->joined_upload=upload;
+                pthread_mutex_unlock(&metal_uploads.mutex);
+            }
+            if (result==VK_SUCCESS) metal_diagnostic_submitted(command);
+            if (result==VK_SUCCESS && command->drawable) {
+                presented=metal_drawable_present(command);
+                if (presented!=VK_SUCCESS && presented!=VK_SUBOPTIMAL_KHR) LOG("Vulkan presentation failed: %d",presented);
+            }
+            pthread_mutex_unlock(&vulkan_mutex);
+            if (upload && result!=VK_SUCCESS) {
+                /* Allocation errors accept no work; flush independent uploads but never retry device loss. */
+                if (result==VK_ERROR_OUT_OF_HOST_MEMORY || result==VK_ERROR_OUT_OF_DEVICE_MEMORY)
+                    upload_result=metal_upload_submit_locked(upload);
+                else { upload_result=result; metal_upload_retire(upload); }
+                pthread_mutex_unlock(&metal_uploads.mutex);
+            }
+        }
+    } else upload_result=metal_upload_flush();
+    if (upload_result!=VK_SUCCESS) {
+        char detail[80];snprintf(detail,sizeof(detail),"Vulkan upload flush result=%d",upload_result);
+        record_failure("Vulkan upload batch submission failed",detail);
+    }
+    metal_command_report_present(presented);
+    for (struct MetalCommandTexture *use=command->textures;use;use=use->next) if(use->layout_used) {
+        if (result==VK_SUCCESS) metal_command_publish_layout(use);
+        pthread_mutex_unlock(&use->texture->mutex);
+    }
+    metal_command_finish_submit_locked(command,result);
     render_diagnostic_cost(13,diagnostic_commit);
 }
-static void metal_queue_drain(struct MetalQueue *queue) {
+#include "command_batch.inc"
+static void metal_queue_drain_mode(struct MetalQueue *queue,int allow_batch) {
     pthread_mutex_lock(&queue->mutex);
     if (queue->draining || !queue->pending_head || metal_command_status(&queue->pending_head->object)<2) {
         pthread_mutex_unlock(&queue->mutex); return;
     }
     queue->draining=1; metal_object_retain((Word)queue);
+    struct MetalQueue *previous=metal_draining_queue;metal_draining_queue=queue;
     for (;;) {
         struct MetalCommand *command=queue->pending_head;
         if (!command || metal_command_status(&command->object)<2) break;
+        struct MetalCommand *group[METAL_SUBMIT_BATCH_LIMIT]={command};
+        unsigned count=1;
         metal_queue_unlink_locked(queue,command);
+        if (allow_batch && command->retained_references) while (count<COUNT(group) && !group[count-1]->drawable) {
+            struct MetalCommand *next=queue->pending_head;
+            if (!next || metal_command_status(&next->object)<2 || !next->retained_references) break;
+            metal_queue_unlink_locked(queue,next);group[count++]=next;
+        }
         pthread_mutex_unlock(&queue->mutex);
-        metal_command_submit(command);
+        if (count==1) metal_command_submit(command);
+        else metal_command_submit_batch(group,count);
         pthread_mutex_lock(&queue->mutex);
     }
-    queue->draining=0; pthread_mutex_unlock(&queue->mutex);
+    metal_draining_queue=previous;
+    queue->draining=0;pthread_cond_broadcast(&queue->drained);pthread_mutex_unlock(&queue->mutex);
     metal_object_release((Word)queue);
 }
+static void metal_queue_drain(struct MetalQueue *queue) { metal_queue_drain_mode(queue,0); }
 static void metal_command_commit(struct MetalCommand *command,const char *selector) {
     struct MetalQueue *queue=(void *)command->object.content[0];
     if (!vulkan.available || !queue->execution_enabled) stop("Metal submission backend unavailable or queue disabled",selector);
@@ -308,12 +388,12 @@ static void metal_command_commit(struct MetalCommand *command,const char *select
     metal_object_retain((Word)command);
     __atomic_store_n(&command->object.content[1],2,__ATOMIC_RELEASE);
     pthread_mutex_unlock(&command->mutex);
-    /* Later commits remain ready without overtaking an earlier reservation.
-     * Queue ownership is released before recording/submission locks are taken. */
-    metal_queue_drain(queue);
+    /* Commit reservations in order; release the queue lock before taking command locks. */
+    if (!metal_submission_defer(command,queue)) metal_queue_drain(queue);
 }
 static void metal_command_wait(struct MetalCommand *command,const char *selector) {
     if (metal_completing_command==command) return;
+    metal_submission_boundary();
     uint64_t diagnostic_start=render_diagnostic_clock();
     pthread_mutex_lock(&command->mutex);
     if (command->object.content[1]<2) { pthread_mutex_unlock(&command->mutex); stop("Waiting on an uncommitted Metal command",selector); }
@@ -398,6 +478,7 @@ static void metal_blit_mipmaps(struct MetalBlitEncoder *encoder,const char *sele
     }
 #endif
 }
+#include "blit_copy.inc"
 static void metal_blit_debug_push(struct MetalBlitEncoder *encoder,const char *selector,Word text) { metal_blit_check(encoder,selector); if (!text) stop("Nil debug group",selector); ++encoder->debug_depth; }
 static void metal_blit_debug_pop(struct MetalBlitEncoder *encoder,const char *selector) { metal_blit_check(encoder,selector); if (!encoder->debug_depth) stop("Unbalanced debug group",selector); --encoder->debug_depth; }
 static Method metal_commands_method(Word object,const char *selector,const char *receiver,int class_receiver) {
@@ -415,6 +496,7 @@ static Method metal_commands_method(Word object,const char *selector,const char 
         if (!strcmp(selector,"setLabel:")) return (Method)metal_resource_set_label;
         if (!strcmp(selector,"endEncoding")) return (Method)metal_blit_end;
         if (!strcmp(selector,"generateMipmapsForTexture:")) return (Method)metal_blit_mipmaps;
+        if (!strcmp(selector,"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:")) return (Method)metal_blit_copy_texture;
         if (!strcmp(selector,"pushDebugGroup:")) return (Method)metal_blit_debug_push;
         if (!strcmp(selector,"popDebugGroup")) return (Method)metal_blit_debug_pop;
         if (!strcmp(selector,"insertDebugSignpost:")) return (Method)noop;

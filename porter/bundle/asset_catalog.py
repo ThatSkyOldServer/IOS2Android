@@ -1,9 +1,4 @@
-"""Decode named CoreUI bitmap renditions at build time, without a macOS runtime.
-
-BOM/CSI field reference: https://github.com/Timac/CARParser (Car.h).
-Supports LZFSE BGRA/GA8, encoding-3 GA8 RLE and internal atlas references.
-Unknown encodings remain explicit; no replacement artwork is synthesized.
-"""
+"""Decode CoreUI bitmaps; BOM/CSI layout follows CARParser Car.h."""
 import hashlib
 import json
 import struct
@@ -51,7 +46,7 @@ def decode_rle(data, width, height, channels):
 class Catalog:
     def __init__(self, raw):
         if raw[:8]!=b'BOMStore': raise ValueError('Not a CoreUI BOM store')
-        self.raw=raw; self.decoded={}
+        self.raw=raw; self.decoded={}; self.decoding=set()
         pointer=struct.unpack_from('>I',raw,16)[0]
         count=struct.unpack_from('>I',raw,pointer)[0]
         self.blocks=[]
@@ -72,6 +67,15 @@ class Catalog:
         for value,key in self.tree('RENDITIONS'):
             values=struct.unpack('<'+'H'*len(self.key_types),self.blocks[key])
             self.renditions.append((dict(zip(self.key_types,values)),value))
+        self.appearances={}
+        if 'APPEARANCEKEYS' in self.named:
+            for value,key in self.tree('APPEARANCEKEYS'):
+                payload=self.blocks[value]
+                if len(payload)!=2:raise ValueError('Invalid CoreUI appearance identifier')
+                identifier=struct.unpack('<H',payload)[0]
+                name=self.blocks[key].rstrip(b'\0').decode('utf-8')
+                if identifier in self.appearances and self.appearances[identifier]!=name:raise ValueError('Conflicting CoreUI appearance identifiers')
+                self.appearances[identifier]=name
 
     def tree(self,name):
         root=struct.unpack_from('>I',self.blocks[self.named[name]],8)[0]
@@ -94,6 +98,15 @@ class Catalog:
         context=tuple(sorted((rendition_key or {}).items()))
         cache_key=(block,context)
         if cache_key in self.decoded:return self.decoded[cache_key]
+        if cache_key in self.decoding:raise ValueError('Cyclic CoreUI atlas reference')
+        self.decoding.add(cache_key)
+        try:
+            result=self._decode_payload(block,rendition_key)
+            self.decoded[cache_key]=result
+            return result
+        finally:self.decoding.remove(cache_key)
+
+    def _decode_payload(self,block,rendition_key):
         b=self.blocks[block]
         if b[:4]!=b'ISTC':raise ValueError('Missing CSI header')
         w,h,scale=struct.unpack_from('<III',b,12);fmt=b[24:28]
@@ -158,7 +171,7 @@ class Catalog:
                     if channels==4:blue,green,red,alpha=raw[at:at+4]
                     else:gray,alpha=raw[at:at+2];red=green=blue=gray
                     pixels.extend([min(255,(c*255+alpha//2)//alpha) if alpha else 0 for c in (red,green,blue)]+[alpha])
-        result=(w,h,scale,bytes(pixels));self.decoded[cache_key]=result;return result
+        return w,h,scale,bytes(pixels)
 
     def images(self, exclusions=(), unsupported=None, include_keys=False):
         for token,name_block in self.tree('FACETKEYS'):
@@ -197,7 +210,8 @@ def prepare_asset_catalog(source,prefix,work,exclusions=()):
     for member in members:
         folder=member.filename[len(prefix):].removesuffix('Assets.car')
         unavailable=[]
-        for name,data,key in Catalog(source.read(member)).images(exclusions if not folder else (),unavailable,include_keys=True):
+        catalog=Catalog(source.read(member))
+        for name,data,key in catalog.images(exclusions if not folder else (),unavailable,include_keys=True):
             target=folder+name
             token=json.dumps([target,key],sort_keys=True,separators=(',',':')).encode('utf8')
             variant=folder+'.i2a/catalog/'+hashlib.sha256(token).hexdigest()+'.png'
@@ -205,14 +219,12 @@ def prepare_asset_catalog(source,prefix,work,exclusions=()):
             if variant in images and hashlib.sha256((root/variant).read_bytes()).hexdigest()!=digest:
                 raise ValueError('Conflicting pixels for one CoreUI rendition key: '+target)
             write(variant,data)
-            row=dict(catalogue=member.filename,name=target,key=key,path=variant,sha256=digest)
+            row=dict(catalogue=member.filename,name=target,key=key,path=variant,sha256=digest,folder=folder,appearance=catalog.appearances.get(key.get(7,0)))
             variants.append(row);candidates.setdefault(target,[]).append(row)
         for item in unavailable:unsupported.append(dict(path=member.filename,name=item['name'],reason=item['reason']))
     aliases={}
     for target,rows in sorted(candidates.items()):
-        # Keep each exact rendition independently. The existing named-image
-        # interface uses neutral traits; it must not get the last dark or
-        # placeholder variant merely because the BOM happened to list it last.
+        # Keep exact renditions separate; choose neutral traits for named-image defaults.
         keys=set().union(*(row['key'] for row in rows))-{1,2,12,15,17}
         varying={kind for kind in keys if len({row['key'].get(kind,0) for row in rows})>1}
         neutral=[row for row in rows if all(row['key'].get(kind,0)==0 for kind in varying|{5,7})]
@@ -223,5 +235,13 @@ def prepare_asset_catalog(source,prefix,work,exclusions=()):
         write(target,(root/chosen['path']).read_bytes());aliases[target]=chosen['path']
     if unsupported:print(f'CoreUI: {len(unsupported)} renditions or trait aliases have no bitmap conversion; original catalogues are retained')
     manifest=dict(inputs=inputs,images=sorted(images),unsupported=unsupported,variants=variants,aliases=aliases)
+    # Keep exact keys available to UIImage trait resolution, including atlas crops.
+    runtime={member.filename[len(prefix):].removesuffix('Assets.car'):[] for member in members}
+    for row in variants:
+        folder=row['folder']
+        runtime[folder].append(dict(name=row['name'][len(folder):],path=row['path'][len(folder):],key=row['key'],appearance=row['appearance']))
+    for folder,rows in runtime.items():
+        write(folder+'.i2a/catalogue.json',json.dumps(rows,sort_keys=True,separators=(',',':')).encode('utf-8'))
+    manifest['images']=sorted(images)
     stamp.write_text(json.dumps(manifest,indent=2),encoding='utf8')
     return [(name,root/name) for name in sorted(images)]

@@ -1,8 +1,9 @@
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 IMAGE_ABI_VERSION = 2
-RUNTIME_INTERFACE_VERSION = 2
+RUNTIME_INTERFACE_VERSION = 4
 SHADER_PACK_VERSION = 2
 ADAPTER_INTERFACE_VERSION = 2
 
@@ -34,3 +35,13 @@ class ImagePatchResult:
 class DirectoryOverlay:
     directory: Path
     date_time: tuple[int, int, int, int, int, int] | None = None
+    exclude_patterns: tuple[str, ...] = ()
+
+    def iter_files(self):
+        """Yield files except matching relative paths; * also matches subdirectories."""
+        patterns = tuple(pattern.casefold() for pattern in self.exclude_patterns)
+        for path in sorted(self.directory.rglob("*")):
+            if path.is_file():
+                relative = path.relative_to(self.directory).as_posix().casefold()
+                if not any(fnmatchcase(relative, pattern) for pattern in patterns):
+                    yield path

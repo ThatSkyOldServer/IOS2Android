@@ -225,9 +225,7 @@ static void metal_diagnostic_command_end(struct MetalCommand *command) {
 }
 static void metal_diagnostic_submitted(struct MetalCommand *command) {
 #if I2A_DEVELOPMENT
-    /* Consecutive submissions through a present marker form a submission group,
-     * not an assumed application's frame. Completion callbacks may arrive out
-     * of order, so retire a group only after every member's fence is complete. */
+    /* Retire a present-delimited group only after every command fence completes. */
     if (!command->diagnostic_timestamps && !metal_diagnostic_enabled) return;
     pthread_mutex_lock(&metal_present_timing_mutex);
     uint64_t generation=metal_present_timing_generation;
@@ -248,10 +246,11 @@ static void metal_diagnostic_present_complete(struct MetalCommand *command,uint6
     uint64_t generation=command->diagnostic_present_generation;
     if (!generation) return;
     if (generation%60==0 && end>=start && end) {
-        LOG("[DIAG-render] GPU command interval: group=%llu index=%u present=%u label=%s startTick=%llu endTick=%llu span=%.3fms",
+        LOG("[DIAG-render] GPU command interval: group=%llu index=%u present=%u label=%s startTick=%llu endTick=%llu span=%.3fms cpuSubmit=%.3fms operations=%u orderedDraws=%llu",
             (unsigned long long)generation,command->diagnostic_submission_index,command->drawable!=NULL,
             command->object.content[2] ? string_bytes(command->object.content[2],"GPU command label") : "unlabelled",
-            (unsigned long long)start,(unsigned long long)end,(end-start)*vulkan.properties.limits.timestampPeriod*1e-6);
+            (unsigned long long)start,(unsigned long long)end,(end-start)*vulkan.properties.limits.timestampPeriod*1e-6,
+            command->diagnostic_submit_ns*1e-6,command->recorded_operations,(unsigned long long)command->diagnostic_ordered_draws);
     }
     pthread_mutex_lock(&metal_present_timing_mutex);
     struct MetalPresentTiming *group=&metal_present_timings[generation%COUNT(metal_present_timings)];
@@ -276,10 +275,13 @@ static void metal_diagnostic_command_complete(struct MetalCommand *command) {
 #if I2A_DEVELOPMENT
     if(command->diagnostic_pass_count) {
         uint64_t ticks[METAL_DIAGNOSTIC_PASSES*2];
-        if(VKD(vkGetQueryPoolResults)(vulkan.device,command->pool_owner->pass_timestamps,0,command->diagnostic_pass_count*2,sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS) {
+        /* Never wait on a query whose timestamp write was not recorded. */
+        unsigned closed=0;
+        while(closed<command->diagnostic_pass_count && command->diagnostic_pass[closed].closed)++closed;
+        if(closed && metal_query_results_complete(command->pool_owner->pass_timestamps,closed*2,sizeof(ticks),ticks)==VK_SUCCESS) {
             uint64_t mask=vulkan.timestamp_bits>=64 ? UINT64_MAX : (1ULL<<vulkan.timestamp_bits)-1;
             pthread_mutex_lock(&metal_pass_sample_mutex);
-            for(unsigned i=0;i<command->diagnostic_pass_count;++i) {
+            for(unsigned i=0;i<closed;++i) {
                 struct MetalPassTiming *sample=&command->diagnostic_pass[i];if(!sample->closed)continue;
                 unsigned index=0;
                 while(index<COUNT(metal_pass_samples)-1 && metal_pass_samples[index].samples &&
@@ -303,7 +305,7 @@ static void metal_diagnostic_command_complete(struct MetalCommand *command) {
     if (command->diagnostic_timestamps) {
         uint64_t ticks[2];
         VkQueryPool pool=command->gpu_timestamps ? command->pool_owner->gpu_timestamps : command->pool_owner->timestamps;
-        if (VKD(vkGetQueryPoolResults)(vulkan.device,pool,0,2,sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS) {
+        if (metal_query_results_complete(pool,2,sizeof(ticks),ticks)==VK_SUCCESS) {
             metal_diagnostic_present_complete(command,ticks[0],ticks[1]);
             uint64_t mask=vulkan.timestamp_bits>=64 ? UINT64_MAX : (1ULL<<vulkan.timestamp_bits)-1;
             uint64_t duration=(uint64_t)(((ticks[1]-ticks[0])&mask)*vulkan.properties.limits.timestampPeriod);
@@ -330,8 +332,23 @@ static void metal_diagnostic_command_complete(struct MetalCommand *command) {
     }
 }
 static void metal_diagnostic_capture(struct MetalRenderEncoder *encoder) {
-    if (!metal_diagnostic_readback || __atomic_load_n(&metal_diagnostic_frames,__ATOMIC_RELAXED)<60 || !encoder->state->pipeline || !encoder->state->pipeline->fragment || !encoder->state->color_count) return;
+    if (!metal_diagnostic_readback || !encoder->state->pipeline || !encoder->state->pipeline->fragment || !encoder->state->color_count) return;
+#if I2A_DEVELOPMENT
+    if(__atomic_load_n(&metal_diagnostic_frames,__ATOMIC_RELAXED)<__atomic_load_n(&metal_capture_after_frames,__ATOMIC_RELAXED))return;
+#endif
     const struct ShaderSpec *spec=encoder->state->pipeline->fragment->spec;
+#if I2A_DEVELOPMENT
+    pthread_mutex_lock(&metal_capture_filter_mutex);
+    unsigned selected=!metal_capture_filter || !*metal_capture_filter;
+    size_t name_length=strlen(spec->name);
+    for(const char *p=metal_capture_filter;p && *p && !selected;) {
+        const char *end=strchr(p,',');size_t length=end ? (size_t)(end-p) : strlen(p);
+        selected=length==name_length && !memcmp(p,spec->name,length);
+        p=end ? end+1 : NULL;
+    }
+    pthread_mutex_unlock(&metal_capture_filter_mutex);
+    if(!selected)return;
+#endif
     unsigned index=(unsigned)(spec-shader_specs);
     static unsigned taken[COUNT(shader_specs)],total;
     if (__atomic_load_n(&total,__ATOMIC_RELAXED)>=16 || __atomic_exchange_n(&taken[index],1,__ATOMIC_RELAXED)) return;
@@ -341,12 +358,28 @@ static void metal_diagnostic_capture(struct MetalRenderEncoder *encoder) {
     if (texture->mips!=1 || texture->layers!=1) return;
     unsigned pixel_bytes=texture->format.format==VK_FORMAT_R16G16B16A16_SFLOAT ? 8 :
         texture->format.format==VK_FORMAT_R8G8B8A8_UNORM || texture->format.format==VK_FORMAT_R8G8B8A8_SRGB ||
-        texture->format.format==VK_FORMAT_B8G8R8A8_UNORM || texture->format.format==VK_FORMAT_B8G8R8A8_SRGB ? 4 : 0;
+        texture->format.format==VK_FORMAT_B8G8R8A8_UNORM || texture->format.format==VK_FORMAT_B8G8R8A8_SRGB ||
+        texture->format.format==VK_FORMAT_A2B10G10R10_UNORM_PACK32 || texture->format.format==VK_FORMAT_B10G11R11_UFLOAT_PACK32 ? 4 : 0;
     if (!pixel_bytes) { LOG("[BUSINESS-capture] Unsupported format: %s format=%u",spec->name,texture->format.format); return; }
     if (__atomic_fetch_add(&total,1,__ATOMIC_RELAXED)>=16) return;
     struct MetalDiagnosticCapture *capture=calloc(1,sizeof(*capture)); if (!capture) return;
     size_t size=texture->width*texture->height*pixel_bytes;
     if (metal_buffer_allocate(&capture->buffer,size,VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=VK_SUCCESS) { free(capture); return; }
+#if I2A_DEVELOPMENT
+    for(unsigned i=0;i<spec->binding_count;++i) {
+        const struct ShaderBindingSpec *binding=&shader_bindings[spec->first_binding+i];
+        if(binding->type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && binding->metal_index<128) {
+            struct MetalTexture *input=encoder->state->textures[1][binding->metal_index];
+            if(input)LOG("[DIAG-capture] shader=%s texture=%u extent=%lux%lu format=%u",spec->name,binding->metal_index,input->width,input->height,input->format.format);
+        }else if(binding->type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && binding->metal_index<31) {
+            struct MetalBoundBuffer *use=&encoder->state->buffers[1][binding->metal_index];
+            if(!use->buffer || !use->buffer->mapped || use->offset>use->buffer->length || binding->metal_size>use->buffer->length-use->offset)continue;
+            char words[64*9+1];size_t used=0,count=(binding->metal_size+3)/4;if(count>64)count=64;
+            for(size_t j=0;j<count;++j){uint32_t value=0;size_t bytes=binding->metal_size-j*4;if(bytes>4)bytes=4;memcpy(&value,(char *)use->buffer->mapped+use->offset+j*4,bytes);used+=(size_t)snprintf(words+used,sizeof(words)-used,"%08x ",value);}
+            words[used]=0;LOG("[DIAG-capture] shader=%s buffer=%u bytes=%u words=%s",spec->name,binding->metal_index,binding->metal_size,words);
+        }
+    }
+#endif
     capture->width=(uint32_t)texture->width; capture->height=(uint32_t)texture->height; capture->format=texture->format.format; capture->name=spec->name;
     metal_render_transition(encoder,texture,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_TRANSFER_READ_BIT);
     VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={capture->width,capture->height,1}};
@@ -356,6 +389,17 @@ static void metal_diagnostic_capture(struct MetalRenderEncoder *encoder) {
     VKD(vkCmdPipelineBarrier)(encoder->command->command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,NULL,1,&barrier,0,NULL);
     capture->next=encoder->command->captures; encoder->command->captures=capture;
 }
+#if I2A_DEVELOPMENT && I2A_SHADER_FRAMEBUFFER_FETCH
+static void metal_diagnostic_fetch(const char *shader,uint64_t draws,uint64_t recording_ns) {
+    if(!metal_diagnostic_enabled)return;
+    pthread_mutex_lock(&metal_fetch_sample_mutex);
+    struct MetalFetchSample *slot=&metal_fetch_samples[COUNT(metal_fetch_samples)-1];
+    for(unsigned i=0;i+1<COUNT(metal_fetch_samples);++i)if(!metal_fetch_samples[i].shader || metal_fetch_samples[i].shader==shader){slot=&metal_fetch_samples[i];break;}
+    if(!slot->shader)slot->shader=slot==&metal_fetch_samples[COUNT(metal_fetch_samples)-1] ? "other" : shader;
+    ++slot->calls;slot->draws+=draws;slot->barriers+=draws;slot->recording_ns+=recording_ns;
+    pthread_mutex_unlock(&metal_fetch_sample_mutex);
+}
+#endif
 static void metal_diagnostic_present(void) {
     if (!metal_diagnostic_enabled) return;
     __atomic_fetch_add(&metal_diagnostic_frames,1,__ATOMIC_RELAXED);
@@ -369,13 +413,17 @@ static void metal_diagnostic_present(void) {
         ns[i]=__atomic_exchange_n(&metal_diagnostic_ns[i],0,__ATOMIC_RELAXED);
         calls[i]=__atomic_exchange_n(&metal_diagnostic_calls[i],0,__ATOMIC_RELAXED);
     }
-    LOG("[DIAG-render] Work per presented frame: frames=%u CPU pipeline=%.3fms descriptors=%.3fms draws=%llu summedGPUCommandSpans=%.3fms commands=%llu timestampBits=%u",frames,
+    LOG("[DIAG-render] Work per presented frame: frames=%u CPU pipeline=%.3fms descriptors=%.3fms descriptorBatchesInWindow=%llu summedGPUCommandSpans=%.3fms commands=%llu timestampBits=%u",frames,
         ns[0]*1e-6/frames,ns[1]*1e-6/frames,(unsigned long long)calls[1],ns[2]*1e-6/frames,(unsigned long long)calls[2],vulkan.timestamp_bits);
 #if I2A_DEVELOPMENT
+    struct MetalFetchSample fetch[COUNT(metal_fetch_samples)];
+    pthread_mutex_lock(&metal_fetch_sample_mutex);memcpy(fetch,metal_fetch_samples,sizeof(fetch));memset(metal_fetch_samples,0,sizeof(metal_fetch_samples));pthread_mutex_unlock(&metal_fetch_sample_mutex);
+    for(unsigned i=0;i<COUNT(fetch);++i)if(fetch[i].calls)
+        LOG("[DIAG-render] Ordered attachment recording: shader=%s guestDraws=%llu vulkanDraws=%llu barriers=%llu hostRecordWall=%.3fms/frame meanExpansion=%.1f",fetch[i].shader,(unsigned long long)fetch[i].calls,(unsigned long long)fetch[i].draws,(unsigned long long)fetch[i].barriers,fetch[i].recording_ns*1e-6/frames,(double)fetch[i].draws/fetch[i].calls);
     struct MetalPassSummary passes[COUNT(metal_pass_samples)];
     pthread_mutex_lock(&metal_pass_sample_mutex);memcpy(passes,metal_pass_samples,sizeof(passes));memset(metal_pass_samples,0,sizeof(metal_pass_samples));pthread_mutex_unlock(&metal_pass_sample_mutex);
     for(unsigned i=0;i<COUNT(passes);++i)if(passes[i].samples)
-        LOG("[DIAG-render] GPU pass sample: label=%s firstShader=%s extent=%ux%u mixed=%u samples=%u meanSpan=%.3fms meanDraws=%.1f meanLoads=%.1f meanStores=%.1f stride=17 resumed=%u snapshotRegions=%llu snapshotColorBytes=%llu",passes[i].label,passes[i].shader,passes[i].width,passes[i].height,passes[i].mixed,passes[i].samples,passes[i].nanoseconds*1e-6/passes[i].samples,(double)passes[i].draws/passes[i].samples,(double)passes[i].loads/passes[i].samples,(double)passes[i].stores/passes[i].samples,passes[i].resumed,(unsigned long long)passes[i].snapshot_regions,(unsigned long long)passes[i].snapshot_color_bytes);
+        LOG("[DIAG-render] GPU pass sample: label=%s firstShader=%s extent=%ux%u mixed=%u samples=%u meanSpan=%.3fms meanDraws=%.1f meanLoads=%.1f meanStores=%.1f stride=17",passes[i].label,passes[i].shader,passes[i].width,passes[i].height,passes[i].mixed,passes[i].samples,passes[i].nanoseconds*1e-6/passes[i].samples,(double)passes[i].draws/passes[i].samples,(double)passes[i].loads/passes[i].samples,(double)passes[i].stores/passes[i].samples);
     struct MetalCommandSample samples[COUNT(metal_command_samples)];
     pthread_mutex_lock(&metal_command_sample_mutex);memcpy(samples,metal_command_samples,sizeof(samples));memset(metal_command_samples,0,sizeof(metal_command_samples));pthread_mutex_unlock(&metal_command_sample_mutex);
     for(unsigned i=0;i<COUNT(samples);++i)if(samples[i].samples)

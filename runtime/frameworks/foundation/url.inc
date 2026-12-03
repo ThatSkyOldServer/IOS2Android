@@ -85,6 +85,9 @@ static Word parsed_url_path(struct HostObject *url) {
     return percent_decode(parts.text+parts.path_start,parts.path_end-parts.path_start);
 }
 static Word url_is_file(struct HostObject *url) { return url->content[1]!=0; }
+static Word url_is_file_reference(struct HostObject *url) {
+    return url_is_file(url) && !strncmp(string_bytes(url->content[0],"isFileReferenceURL"),"/.file/id=",10);
+}
 static Word url_absolute(struct HostObject *url,const char *selector) {
     if (!url->content[1]) return url->content[0];
     Word escaped=percent_encode(url->content[0],"/!$&'()*+,;=:@",NULL);
@@ -107,6 +110,18 @@ static Word url_component(struct HostObject *url,const char *selector) {
     } else if (!strcmp(selector,"fragment")) {
         if (p.fragment==SIZE_MAX) return 0;
         start=p.fragment+1; end=p.size;
+    } else if (!strcmp(selector,"user") || !strcmp(selector,"password")) {
+        if (p.authority_start==SIZE_MAX) return 0;
+        size_t at=SIZE_MAX;
+        for (size_t i=p.authority_start;i<p.authority_end;++i) if (p.text[i]=='@') at=i;
+        if (at==SIZE_MAX) return 0;
+        start=p.authority_start; end=at;
+        const char *colon=memchr(p.text+start,':',end-start);
+        if (!strcmp(selector,"password")) {
+            if (!colon) return 0;
+            start=(size_t)(colon-p.text)+1;
+        } else if (colon) end=(size_t)(colon-p.text);
+        return percent_decode(p.text+start,end-start);
     } else if (!strcmp(selector,"host")) {
         if (p.authority_start==SIZE_MAX) return 0;
         start=p.authority_start; end=p.authority_end;
@@ -219,8 +234,9 @@ static Method url_method(Word object,const char *selector,const char *receiver,i
             if (!strcmp(selector,"absoluteString") || !strcmp(selector,"description")) return (Method)url_absolute;
             if (!strcmp(selector,"absoluteURL")) return (Method)identity;
             if (!strcmp(selector,"isFileURL")) return (Method)url_is_file;
+            if (!strcmp(selector,"isFileReferenceURL")) return (Method)url_is_file_reference;
             if (!strcmp(selector,"port")) return (Method)url_port;
-            if (!strcmp(selector,"scheme") || !strcmp(selector,"host") || !strcmp(selector,"query") || !strcmp(selector,"fragment")) return (Method)url_component;
+            if (!strcmp(selector,"scheme") || !strcmp(selector,"host") || !strcmp(selector,"query") || !strcmp(selector,"fragment") || !strcmp(selector,"user") || !strcmp(selector,"password")) return (Method)url_component;
             if (!strcmp(selector,"URLByDeletingPathExtension") || !strcmp(selector,"URLByDeletingLastPathComponent")) return (Method)url_delete_path;
             if (!strcmp(selector,"URLByAppendingPathComponent:")) return (Method)url_append_path;
             if (!strcmp(selector,"URLByAppendingPathComponent:isDirectory:")) return (Method)url_append_directory;

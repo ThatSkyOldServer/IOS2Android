@@ -19,10 +19,10 @@ static Word regex_create(Word cls,const char *selector,Word pattern,Word options
     if (error) *error=0;
     if (!pattern || (options&~127UL)) stop("Invalid regular expression options",selector);
     JNIEnv *env=attached_environment(selector);
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID compile=(*env)->GetMethodID(env,type,"compileExpression","(Ljava/lang/String;I)Ljava/util/regex/Pattern;");
     jstring text=regex_string(env,pattern,selector);
-    jobject compiled=(*env)->CallObjectMethod(env,activity,compile,text,(jint)options);
+    jobject compiled=host_call_object(env,compile,text,(jint)options);
     (*env)->DeleteLocalRef(env,text); (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) {
         Word message=regex_exception(env,selector);
@@ -71,11 +71,11 @@ static Word regex_matches(struct RegularExpression *expression,const char *selec
     check_range(range,string_length(string,selector),selector);
     if (range.location>INT32_MAX || range.length>INT32_MAX || (options&~31UL)) stop("Unsupported regex match options",selector);
     JNIEnv *env=attached_environment(selector);
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID matches=(*env)->GetMethodID(env,type,"expressionMatches","(Ljava/util/regex/Pattern;Ljava/lang/String;IIII)[J");
     jstring text=regex_string(env,string,selector);
     int first=!strcmp(selector,"firstMatchInString:options:range:") || !strcmp(selector,"rangeOfFirstMatchInString:options:range:");
-    jlongArray result=(*env)->CallObjectMethod(env,activity,matches,expression->compiled,text,(jint)options,(jint)range.location,(jint)range.length,first ? 1 : 0);
+    jlongArray result=host_call_object(env,matches,expression->compiled,text,(jint)options,(jint)range.location,(jint)range.length,first ? 1 : 0);
     (*env)->DeleteLocalRef(env,text); (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { Word message=regex_exception(env,selector); stop("Regex matching failed",string_bytes(message,selector)); }
     jlong header[3]; (*env)->GetLongArrayRegion(env,result,0,3,header);
@@ -115,10 +115,10 @@ static Word regex_replace(struct RegularExpression *expression,const char *selec
     check_range(range,string_length(string,selector),selector);
     if (range.location>INT32_MAX || range.length>INT32_MAX || (options&~31UL)) stop("Unsupported regex match options",selector);
     JNIEnv *env=attached_environment(selector);
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID replace=(*env)->GetMethodID(env,type,"expressionReplace","(Ljava/util/regex/Pattern;Ljava/lang/String;IIILjava/lang/String;)Ljava/lang/String;");
     jstring text=regex_string(env,string,selector),template=regex_string(env,replacement,selector);
-    jstring result=(*env)->CallObjectMethod(env,activity,replace,expression->compiled,text,(jint)options,(jint)range.location,(jint)range.length,template);
+    jstring result=host_call_object(env,replace,expression->compiled,text,(jint)options,(jint)range.location,(jint)range.length,template);
     (*env)->DeleteLocalRef(env,text); (*env)->DeleteLocalRef(env,template); (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { Word message=regex_exception(env,selector); stop("Regex replacement failed",string_bytes(message,selector)); }
     Word value=string_from_java(env,result,selector); (*env)->DeleteLocalRef(env,result); return value;

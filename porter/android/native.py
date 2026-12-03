@@ -173,12 +173,15 @@ def build(context, extension_sources, standalone=False, adapter=None):
         "-gline-tables-only",
         "-DI2A_DEVELOPMENT=" + str(int(context.development)),
         "-DI2A_SHADER_DIAGNOSTICS=" + str(int(context.shader_diagnostics)),
+        "-DI2A_STARTUP_STALL_DIAGNOSTICS=" + str(int(context.development and context.host.get("startup_stall_diagnostics", False))),
         "-DI2A_HAS_EXTENSION=" + str(int(bool(sources))),
         "-I" + str(work),
         "-I" + str(ROOT / "runtime/include"),
         "-I" + str(ROOT / "runtime/core"),
         "-I" + str(tools["blocks_headers"]),
         "-I" + str(tools["plist"] / "include"),
+        "-fexceptions",
+        "-funwind-tables",
         "-ffunction-sections",
         "-fdata-sections",
         *options,
@@ -207,8 +210,7 @@ def build(context, extension_sources, standalone=False, adapter=None):
         output,
     )
     if not standalone:
-        # Keep symbol/line information beside the deliverable, while the APK
-        # may still strip and protect its native code and constants.
+        # Preserve symbols before optional native postprocessing.
         import lief
         binary = lief.ELF.parse(str(output))
         guest = binary.get_symbol("guest_text")

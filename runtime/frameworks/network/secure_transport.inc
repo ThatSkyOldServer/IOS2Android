@@ -190,7 +190,7 @@ static struct Trust *i2a_tls_peer_trust(void *store) {
         jobject parsed=NULL;
         if (encoded && written==length) {
             (*env)->SetByteArrayRegion(env,encoded,0,length,(jbyte *)bytes);
-            parsed=(*env)->CallObjectMethod(env,activity,certificate_method,encoded);
+            parsed=host_call_object(env,certificate_method,encoded);
         }
         free(bytes);
         if (parsed && !(*env)->ExceptionCheck(env)) (*env)->SetObjectArrayElement(env,chain,output++,parsed);

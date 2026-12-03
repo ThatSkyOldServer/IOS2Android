@@ -26,7 +26,7 @@ static void metal_presentation_renderer_destroy(struct MetalPresentationRenderer
     memset(state,0,sizeof(*state));
 }
 static VkResult metal_presentation_renderer_create(struct MetalPresentationRenderer *state,VkFormat format,
-        const VkImage *images,unsigned count,VkExtent2D extent,const char **operation) {
+        const VkImage *images,unsigned count,VkExtent2D extent,VkImageLayout final_layout,const char **operation) {
     VkResult result=VK_SUCCESS;
     VkShaderModule vertex=VK_NULL_HANDLE,fragment=VK_NULL_HANDLE;
     VkDescriptorSetLayout *layouts=NULL;
@@ -40,7 +40,7 @@ static VkResult metal_presentation_renderer_create(struct MetalPresentationRende
 #define PRESENT_CREATE(name,...) do { *operation=#name; result=VKD(name)(__VA_ARGS__); if(result!=VK_SUCCESS)goto failed; } while(0)
     VkAttachmentDescription attachment={.format=format,.samples=VK_SAMPLE_COUNT_1_BIT,.loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,
         .storeOp=VK_ATTACHMENT_STORE_OP_STORE,.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE,
-        .initialLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,.finalLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
+        .initialLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,.finalLayout=final_layout};
     VkAttachmentReference color={0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription subpass={.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,.colorAttachmentCount=1,.pColorAttachments=&color};
     VkRenderPassCreateInfo pass={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,.attachmentCount=1,.pAttachments=&attachment,.subpassCount=1,.pSubpasses=&subpass};

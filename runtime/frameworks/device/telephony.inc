@@ -1,8 +1,8 @@
  
 static Word telephony_value(Word object,const char *selector) {
-    JNIEnv *env=attached_environment(selector); jclass type=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass type=host_class_local(env);
     jmethodID query=(*env)->GetMethodID(env,type,"telephonyInfo","()[Ljava/lang/String;");
-    jobjectArray values=(*env)->CallObjectMethod(env,activity,query);
+    jobjectArray values=host_call_object(env,query);
     (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return 0; }
     if (!values) return 0;

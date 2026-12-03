@@ -103,6 +103,9 @@ static struct DarwinSinCosDouble darwin_sincos(double value) {
 static int darwin_isnanf(float value) { return isnan(value)!=0; }
 static int darwin_isfinitef(float value) { return isfinite(value)!=0; }
 static int darwin_isinff(float value) { return isinf(value)!=0; }
+static int darwin_isnand(double value) { return isnan(value)!=0; }
+static int darwin_isinfd(double value) { return isinf(value)!=0; }
+static float darwin_exp10f(float value) { return powf(10.0f,value); }
 static double darwin_exp10(double value) { return pow(10.0,value); }
 static __attribute__((noreturn)) void darwin_assert(const char *function,const char *file,int line,const char *expression) {
     char detail[420];
@@ -175,6 +178,9 @@ static Word resolve_libsystem_import(const char *name) {
     if (!strcmp(name,"___isnanf")) return (Word)darwin_isnanf;
     if (!strcmp(name,"___isfinitef")) return (Word)darwin_isfinitef;
     if (!strcmp(name,"___isinff")) return (Word)darwin_isinff;
+    if (!strcmp(name,"___isnand")) return (Word)darwin_isnand;
+    if (!strcmp(name,"___isinfd")) return (Word)darwin_isinfd;
+    if (!strcmp(name,"___exp10f")) return (Word)darwin_exp10f;
     if (!strcmp(name,"___sincosf_stret")) return (Word)darwin_sincosf;
     if (!strcmp(name,"___sincos_stret")) return (Word)darwin_sincos;
     if (!strcmp(name,"___exp10")) return (Word)darwin_exp10;

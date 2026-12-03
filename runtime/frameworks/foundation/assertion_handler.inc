@@ -1,5 +1,3 @@
-/* Foundation assertion failures raise the original NSException path. The
- * thread-local handler is static; nothing executes on a healthy/frame path. */
 static _Thread_local struct HostObject native_assertion_handler;
 static Word assertion_current_handler(Word cls) { native_assertion_handler.isa=cls; return (Word)&native_assertion_handler; }
 __attribute__((used,noinline,noreturn)) static void assertion_method_failure(Word self,const char *selector,const char *method,Word object,Word file,intptr_t line,Word description,const unsigned char *arguments) {

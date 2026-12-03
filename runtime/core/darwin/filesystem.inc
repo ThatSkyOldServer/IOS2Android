@@ -144,7 +144,7 @@ static int io_stat(const char *path,struct stat *info){
     const char *relative=bundle_relative(path);if(!relative)return stat(path,info);char *normal=bundle_normal_path(relative);if(!normal)return -1;ino_t inode=bundle_inode(normal);char *name=NULL;if(asprintf(&name,"%s%s%s",GUEST_BUNDLE_NAME,*normal ? "/" : "",normal)<0){free(normal);errno=ENOMEM;return -1;}
     AAsset *asset=AAssetManager_open(bundle_assets,name,AASSET_MODE_RANDOM);free(name);
     if(asset){bundle_stat_info(info,AAsset_getLength64(asset),inode,S_IFREG);AAsset_close(asset);free(normal);return 0;}
-    JNIEnv *env=attached_environment("Bundle metadata");static jmethodID method;if(!method){jclass type=(*env)->GetObjectClass(env,activity);method=(*env)->GetMethodID(env,type,"bundleEntryType","(Ljava/lang/String;)I");(*env)->DeleteLocalRef(env,type);}jstring key=(*env)->NewStringUTF(env,normal);free(normal);int kind=(*env)->CallIntMethod(env,activity,method,key);(*env)->DeleteLocalRef(env,key);
+    JNIEnv *env=attached_environment("Bundle metadata");static jmethodID method;if(!method){jclass type=host_class_local(env);method=(*env)->GetMethodID(env,type,"bundleEntryType","(Ljava/lang/String;)I");(*env)->DeleteLocalRef(env,type);}jstring key=(*env)->NewStringUTF(env,normal);free(normal);int kind=host_call_int(env,method,key);(*env)->DeleteLocalRef(env,key);
     if(kind==2){bundle_stat_info(info,0,inode,S_IFDIR);return 0;}errno=ENOENT;return -1;
 }
 static void *io_mmap(void *address,size_t length,int protection,int flags,int fd,off_t offset){
@@ -212,6 +212,20 @@ static Word manager_directory_urls(Word self,const char *selector,Word directory
 }
 
 static Word home_directory(void) { return copy_string(files_directory); }
+static Word application_group_path(Word identifier,int *configured) {
+    if(configured)*configured=0;if(!identifier)return 0;
+    JNIEnv *env=attached_environment("Application group");if((*env)->PushLocalFrame(env,8)<0){(*env)->ExceptionClear(env);return 0;}
+    jclass type=host_class_local(env);
+    jmethodID path=type ? (*env)->GetMethodID(env,type,"applicationGroupContainer","(Ljava/lang/String;)Ljava/lang/String;") : NULL;
+    jmethodID known=type ? (*env)->GetMethodID(env,type,"applicationGroupConfigured","(Ljava/lang/String;)Z") : NULL;
+    struct TextView view=text_view(identifier,"Application group");jstring name=java_string(env,view,"Application group");free(view.owned);Word result=0;
+    if(name && path && known && !(*env)->ExceptionCheck(env)){
+        int enabled=host_call_boolean(env,known,name);if(configured)*configured=enabled;
+        jstring value=host_call_object(env,path,name);if(value && !(*env)->ExceptionCheck(env))result=string_from_java(env,value,"Application group container");
+    }
+    if((*env)->ExceptionCheck(env))(*env)->ExceptionClear(env);(*env)->PopLocalFrame(env,NULL);return result;
+}
+static Word manager_group_container(Word object,const char *selector,Word identifier) { Word path=application_group_path(identifier,NULL);return path ? file_url(path) : 0; }
 static Word temporary_directory(void) {
     Word root=directory_path(13);
     Word path=append_path(root,"temporary directory",copy_string("tmp"));
@@ -239,7 +253,7 @@ static Word error_description(struct HostObject *error) {
 static Word file_failure(Word *error,const char *path,int code) {
     if (error) {
         struct GuestMap *info=(void *)empty_map(external_class("_OBJC_CLASS_$_NSDictionary"));
-        map_set(info,"file error",copy_string(path),copy_string("NSFilePath"));
+        if (path) map_set(info,"file error",copy_string(path),copy_string("NSFilePath"));
         map_set(info,"file error",copy_string(strerror(code)),copy_string("NSLocalizedDescription"));
         *error=error_with_domain(external_class("_OBJC_CLASS_$_NSError"),"file error",copy_string("NSPOSIXErrorDomain"),code,(Word)info);
     }
@@ -249,8 +263,10 @@ static Word file_failure(Word *error,const char *path,int code) {
 static int writable_sandbox_path(const char *path) {
     size_t root=strlen(files_directory);
     if (strncmp(path,files_directory,root) || path[root]!='/' || strstr(path,"/../") || !strcmp(strrchr(path,'/'),"/..")) {
-        errno=EACCES;
-        return 0;
+        JNIEnv *env=attached_environment("Group file permission");if((*env)->PushLocalFrame(env,8)<0){(*env)->ExceptionClear(env);errno=EACCES;return 0;}
+        jclass type=host_class_local(env);jmethodID method=type ? (*env)->GetMethodID(env,type,"applicationGroupWritable","(Ljava/lang/String;)Z") : NULL;
+        jstring name=method ? (*env)->NewStringUTF(env,path) : NULL;int allowed=name && !(*env)->ExceptionCheck(env) ? host_call_boolean(env,method,name) : 0;
+        if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);allowed=0;}(*env)->PopLocalFrame(env,NULL);if(!allowed)errno=EACCES;return allowed;
     }
     return 1;
 }
@@ -261,10 +277,10 @@ static Word manager_exists(Word self,const char *selector,Word filename,unsigned
     const char *relative=bundle_relative(logical);
     if (relative) {
         JNIEnv *env=attached_environment(selector);
-        jclass cls=(*env)->GetObjectClass(env,activity);
+        jclass cls=host_class_local(env);
         jmethodID query=(*env)->GetMethodID(env,cls,"bundleEntryType","(Ljava/lang/String;)I");
         jstring key=(*env)->NewStringUTF(env,relative);
-        jint type=(*env)->CallIntMethod(env,activity,query,key);
+        jint type=host_call_int(env,query,key);
         (*env)->DeleteLocalRef(env,key); (*env)->DeleteLocalRef(env,cls);
         if (is_directory) *is_directory=type==2;
         return type!=0;
@@ -302,14 +318,15 @@ static Word manager_filesystem_attributes(Word self,const char *selector,Word fi
 }
 
 static Word manager_list(Word self,const char *selector,Word filename,Word *error) {
+    if (!filename) return file_failure(error,NULL,EINVAL);
     const char *path=string_bytes(filename,selector);
     const char *relative=bundle_relative(path);
     if (relative) {
         JNIEnv *env=attached_environment(selector);
-        jclass cls=(*env)->GetObjectClass(env,activity);
+        jclass cls=host_class_local(env);
         jmethodID list=(*env)->GetMethodID(env,cls,"bundleList","(Ljava/lang/String;)[Ljava/lang/String;");
         jstring key=(*env)->NewStringUTF(env,relative);
-        jobjectArray names=(*env)->CallObjectMethod(env,activity,list,key);
+        jobjectArray names=host_call_object(env,list,key);
         (*env)->DeleteLocalRef(env,key); (*env)->DeleteLocalRef(env,cls);
         if (!names) return file_failure(error,path,ENOENT);
         struct Sequence *items=(void *)sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));
@@ -440,6 +457,7 @@ static Word manager_single_directory(Word object,const char *selector,Word direc
 static Method filesystem_method(Word object,const char *selector,const char *receiver,int class_receiver) {
     if (!receiver) return NULL;
     if (!class_receiver && !strcmp(receiver,"_OBJC_CLASS_$_NSFileManager")) {
+        if (!strcmp(selector,"containerURLForSecurityApplicationGroupIdentifier:")) return (Method)manager_group_container;
         if (!strcmp(selector,"URLForDirectory:inDomain:appropriateForURL:create:error:")) return (Method)manager_single_directory;
         if (!strcmp(selector,"URLsForDirectory:inDomains:")) return (Method)manager_directory_urls;
         if (!strcmp(selector,"fileExistsAtPath:")) return (Method)manager_exists_simple;

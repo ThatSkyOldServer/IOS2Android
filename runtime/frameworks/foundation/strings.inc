@@ -9,7 +9,7 @@ static void check_range(struct GuestRange range,size_t length,const char *operat
 
 static Word text_copy(Word self,const char *selector) {
     int mutable=!strcmp(selector,"mutableCopy") || !strcmp(selector,"mutableCopyWithZone:");
-    if (!mutable && read_word(self)==external_class("_OBJC_CLASS_$_NSString")) return self;
+    if (!mutable && read_word(self)==external_class("_OBJC_CLASS_$_NSString")) return metal_object_retain(self);
     struct TextView text=text_view(self,selector);
     Word result=text_from_units(external_class(mutable ? "_OBJC_CLASS_$_NSMutableString" : "_OBJC_CLASS_$_NSString"),text.units,text.length);
     free(text.owned);
@@ -46,6 +46,10 @@ static Word text_from_characters(Word cls,const char *selector,const uint16_t *s
 
 static Word text_from_cstring(Word cls,const char *selector,const char *source,Word encoding) {
     return source ? text_decode(cls,source,strlen(source),encoding) : 0;
+}
+static Word text_init_cstring(Word self,const char *selector,const char *source,Word encoding) {
+    Word result=text_from_cstring(read_word(self),selector,source,encoding);
+    free((void *)self);return result;
 }
 
 static Word text_init_bytes(Word self,const char *selector,const void *source,size_t length,Word encoding) {
@@ -136,9 +140,9 @@ static Word text_case(Word self,const char *selector) {
     JNIEnv *env=attached_environment(selector);
     jstring input=java_string(env,text,selector);
     free(text.owned);
-    jclass type=(*env)->GetObjectClass(env,activity);
+    jclass type=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,type,"transformText","(Ljava/lang/String;I)Ljava/lang/String;");
-    jstring value=(*env)->CallObjectMethod(env,activity,method,input,mode);
+    jstring value=host_call_object(env,method,input,mode);
     Word result=string_from_java(env,value,selector);
     (*env)->DeleteLocalRef(env,value); (*env)->DeleteLocalRef(env,input); (*env)->DeleteLocalRef(env,type);
     return result;
@@ -166,9 +170,9 @@ static struct GuestRange text_find_range(Word self,const char *selector,Word nee
     if ((options&1) || (options&1024)) {
         JNIEnv *env=attached_environment(selector);
         jstring a=java_string(env,text,selector),b=java_string(env,part,selector);
-        jclass type=(*env)->GetObjectClass(env,activity);
+        jclass type=host_class_local(env);
         jmethodID method=(*env)->GetMethodID(env,type,"findText","(Ljava/lang/String;Ljava/lang/String;III)J");
-        jlong packed=(*env)->CallLongMethod(env,activity,method,a,b,(jint)options,(jint)range.location,(jint)range.length);
+        jlong packed=host_call_long(env,method,a,b,(jint)options,(jint)range.location,(jint)range.length);
         (*env)->DeleteLocalRef(env,a); (*env)->DeleteLocalRef(env,b); (*env)->DeleteLocalRef(env,type);
         if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); stop("Invalid string search",selector); }
         if (packed>=0) found=(struct GuestRange){(uint64_t)packed>>32,(uint32_t)packed};
@@ -319,6 +323,7 @@ static Method strings_method(Word object,const char *selector,const char *receiv
         if (!strcmp(selector,"containsString:")) return (Method)text_contains;
         if (!strcmp(selector,"initWithString:")) return (Method)text_init_string;
         if (!strcmp(selector,"initWithUTF8String:")) return (Method)text_init_utf8;
+        if (!strcmp(selector,"initWithCString:encoding:")) return (Method)text_init_cstring;
         if (!strcmp(selector,"initWithBytes:length:encoding:")) return (Method)text_init_bytes;
         if (!strcmp(selector,"copy") || !strcmp(selector,"mutableCopy") || !strcmp(selector,"copyWithZone:") || !strcmp(selector,"mutableCopyWithZone:")) return (Method)text_copy;
         if (!strcmp(selector,"substringWithRange:")) return (Method)text_subrange;

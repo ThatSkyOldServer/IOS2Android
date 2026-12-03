@@ -8,10 +8,10 @@ static Word locale_init_identifier(Word object,const char *selector,Word identif
     Word result=locale_from_identifier(read_word(object),selector,identifier); free((void *)object); return result;
 }
 static Word locale_property(struct HostObject *object,const char *selector,Word key) {
-    JNIEnv *env=attached_environment(selector); jclass type=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass type=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,type,"localeInfo","(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
     jstring identifier=object->content[0] ? http_java_string(env,object->content[0]) : NULL,name=http_java_string(env,key);
-    jstring value=(*env)->CallObjectMethod(env,activity,method,identifier,name);
+    jstring value=host_call_object(env,method,identifier,name);
     Word result=value ? string_from_java(env,value,selector) : 0;
     if (value) (*env)->DeleteLocalRef(env,value);
     if (identifier) (*env)->DeleteLocalRef(env,identifier);
@@ -22,9 +22,9 @@ static Word locale_property(struct HostObject *object,const char *selector,Word 
 static Word locale_component(struct HostObject *object,const char *selector) { return locale_property(object,selector,copy_string(selector)); }
 static Word locale_system(Word cls,const char *selector) { return locale_from_identifier(cls,selector,copy_string("")); }
 static Word locale_languages(Word cls,const char *selector) {
-    JNIEnv *env=attached_environment(selector); jclass type=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass type=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,type,"preferredLanguages","()[Ljava/lang/String;");
-    jobjectArray languages=(*env)->CallObjectMethod(env,activity,method);
+    jobjectArray languages=host_call_object(env,method);
     Word result=sequence_empty(external_class("_OBJC_CLASS_$_NSArray"));
     for (jsize i=0;languages && i<(*env)->GetArrayLength(env,languages);++i) {
         jstring language=(*env)->GetObjectArrayElement(env,languages,i);
@@ -46,10 +46,10 @@ static Word locale_components(Word cls,const char *selector,Word identifier) {
 }
 static Word locale_canonical_identifier(Word cls,const char *selector,Word identifier) {
     if (!identifier) return 0;
-    JNIEnv *env=attached_environment(selector); jclass type=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass type=host_class_local(env);
     jmethodID canonical=(*env)->GetMethodID(env,type,"canonicalLocaleIdentifier","(Ljava/lang/String;Z)Ljava/lang/String;");
     jstring input=http_java_string(env,identifier);
-    jstring output=(*env)->CallObjectMethod(env,activity,canonical,input,(jboolean)!strcmp(selector,"canonicalLanguageIdentifierFromString:"));
+    jstring output=host_call_object(env,canonical,input,(jboolean)!strcmp(selector,"canonicalLanguageIdentifierFromString:"));
     Word result=output ? string_from_java(env,output,selector) : 0;
     if (output) (*env)->DeleteLocalRef(env,output); (*env)->DeleteLocalRef(env,input); (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); stop("Android locale canonicalization failed",selector); }
@@ -58,14 +58,14 @@ static Word locale_canonical_identifier(Word cls,const char *selector,Word ident
 static Word locale_identifier_components(Word cls,const char *selector,struct GuestMap *components) {
     if (!components) stop("Nil locale components",selector);
     const char *const keys[]={"kCFLocaleLanguageCode","kCFLocaleCountryCode","kCFLocaleScriptCode","kCFLocaleVariantCode"};
-    JNIEnv *env=attached_environment(selector); jclass type=(*env)->GetObjectClass(env,activity),string=(*env)->FindClass(env,"java/lang/String");
+    JNIEnv *env=attached_environment(selector); jclass type=host_class_local(env),string=(*env)->FindClass(env,"java/lang/String");
     jobjectArray parts=(*env)->NewObjectArray(env,4,string,NULL);
     for (unsigned i=0;i<COUNT(keys);++i) {
         Word value=map_get(components,selector,copy_string(keys[i])); jstring input=value ? http_java_string(env,value) : NULL;
         (*env)->SetObjectArrayElement(env,parts,i,input); if (input) (*env)->DeleteLocalRef(env,input);
     }
     jmethodID combine=(*env)->GetMethodID(env,type,"localeIdentifierFromComponents","([Ljava/lang/String;)Ljava/lang/String;");
-    jstring output=(*env)->CallObjectMethod(env,activity,combine,parts); Word result=output ? string_from_java(env,output,selector) : 0;
+    jstring output=host_call_object(env,combine,parts); Word result=output ? string_from_java(env,output,selector) : 0;
     if (output) (*env)->DeleteLocalRef(env,output); (*env)->DeleteLocalRef(env,parts); (*env)->DeleteLocalRef(env,string); (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); stop("Invalid locale components",selector); } return result;
 }
@@ -98,10 +98,10 @@ static Word locale_language_direction(Word cls,const char *selector,Word languag
 static Word timezone_offset_date(struct HostObject *zone,const char *selector,Word date) {
     if (zone->content[2]==2) return zone->content[1];
     double seconds=date ? date_seconds(date) : scheduling_now();
-    JNIEnv *env=attached_environment(selector); jclass type=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass type=host_class_local(env);
     jmethodID method=(*env)->GetMethodID(env,type,"timezoneOffset","(Ljava/lang/String;J)I");
     jstring name=http_java_string(env,zone->content[0]);
-    int value=(*env)->CallIntMethod(env,activity,method,name,(jlong)(seconds*1000));
+    int value=host_call_int(env,method,name,(jlong)(seconds*1000));
     (*env)->DeleteLocalRef(env,name); (*env)->DeleteLocalRef(env,type); return (Word)(intptr_t)value;
 }
 static Word timezone_offset(struct HostObject *zone,const char *selector) { return timezone_offset_date(zone,selector,0); }
@@ -109,11 +109,11 @@ static Word text_compare_locale(Word object,const char *selector,Word other,Word
     if (options&~0x3cfUL) stop("Unsupported string comparison options",selector);
     struct TextView source=text_view(object,selector),right=text_view(other,selector); check_range(range,source.length,selector);
     struct TextView left={.units=source.units+range.location,.length=range.length};
-    JNIEnv *env=attached_environment(selector); jclass type=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment(selector); jclass type=host_class_local(env);
     jmethodID compare=(*env)->GetMethodID(env,type,"compareText","(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)I");
     jstring first=java_string(env,left,selector),second=java_string(env,right,selector),name=NULL;
     if (locale) name=http_java_string(env,locale_component((void *)locale,"localeIdentifier"));
-    int result=(*env)->CallIntMethod(env,activity,compare,first,second,(jint)options,name);
+    int result=host_call_int(env,compare,first,second,(jint)options,name);
     (*env)->DeleteLocalRef(env,first); (*env)->DeleteLocalRef(env,second); if (name) (*env)->DeleteLocalRef(env,name); (*env)->DeleteLocalRef(env,type);
     free(source.owned); free(right.owned);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); stop("Android string comparison failed",selector); }

@@ -79,9 +79,7 @@ static VkResult metal_buffer_allocate(struct MetalBuffer *buffer,size_t length,V
     render_diagnostic_cost(11,diagnostic_allocate);
     return VK_SUCCESS;
 }
-/* Reuse mapped upload memory only after the real immediate-transfer fence has
- * completed. Borrowers own separate slots, so worker uploads cannot overwrite
- * bytes still in use by another command. The cache is bounded to 64 MiB. */
+/* Reuse upload slots only after their transfer fence; bound cached bytes to 64 MiB. */
 struct MetalStaging { struct MetalBuffer buffer; size_t capacity; int cached; Word destination; struct MetalStaging *next; };
 static pthread_mutex_t metal_staging_mutex=PTHREAD_MUTEX_INITIALIZER;
 static struct MetalStaging *metal_staging_free;
@@ -135,47 +133,62 @@ static size_t metal_staging_trim(void) {
     while(entries) {struct MetalStaging *next=entries->next;metal_buffer_dispose(&entries->buffer);free(entries);entries=next;}
     return bytes;
 }
-/* Uploads only feed later GPU work. Record them together, submit before any
- * guest command, and retain staging bytes until the real upload fence signals.
- * Queue order plus the existing transfer barriers establish GPU visibility.
- * Eight batches bound work in flight; backpressure waits only at that limit. */
-struct MetalUploadBatch { VkCommandPool pool; VkCommandBuffer command; VkFence fence; struct MetalStaging *staging; size_t bytes; unsigned operations,submitted; };
+/* Joined uploads borrow the guest fence; standalone uploads own their fence. */
+struct MetalUploadBatch { VkCommandPool pool; VkCommandBuffer command; VkFence fence,submitted_fence; struct MetalStaging *staging; size_t bytes; unsigned operations; };
 static struct { pthread_mutex_t mutex; struct MetalUploadBatch batches[8],*active; } metal_uploads={.mutex=PTHREAD_MUTEX_INITIALIZER};
 static void metal_upload_retire(struct MetalUploadBatch *batch) {
     while (batch->staging) { struct MetalStaging *slot=batch->staging; batch->staging=slot->next; metal_staging_release(slot); }
-    batch->submitted=batch->operations=0; batch->bytes=0;
+    batch->submitted_fence=VK_NULL_HANDLE; batch->operations=0; batch->bytes=0;
+}
+static struct MetalUploadBatch *metal_upload_seal_locked(VkResult *result) {
+    struct MetalUploadBatch *batch=metal_uploads.active;
+    if (!batch || !batch->operations) return NULL;
+    *result=VKD(vkEndCommandBuffer)(batch->command);
+    metal_uploads.active=NULL;
+    if (*result==VK_SUCCESS) return batch;
+    metal_upload_retire(batch); return NULL;
+}
+static void metal_upload_submitted_locked(struct MetalUploadBatch *batch,VkFence fence) {
+    batch->submitted_fence=fence;
+#if I2A_DEVELOPMENT
+    static unsigned logged;
+    if (render_diagnostics_requested && __atomic_fetch_add(&logged,1,__ATOMIC_RELAXED)<16)
+        LOG("[DIAG-render] Upload batch submitted: operations=%u bytes=%zu joined=%u",batch->operations,batch->bytes,(unsigned)(fence!=batch->fence));
+#endif
+}
+static VkResult metal_upload_submit_locked(struct MetalUploadBatch *batch) {
+    VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&batch->command};
+    uint64_t lock=render_diagnostic_clock(); pthread_mutex_lock(&vulkan_mutex); render_diagnostic_cost(8,lock);
+    VkResult result=VKD(vkQueueSubmit)(vulkan.queue,1,&submit,batch->fence); pthread_mutex_unlock(&vulkan_mutex);
+    if (result==VK_SUCCESS) metal_upload_submitted_locked(batch,batch->fence);
+    else metal_upload_retire(batch);
+    return result;
 }
 static VkResult metal_upload_flush_locked(void) {
-    struct MetalUploadBatch *batch=metal_uploads.active;
-    if (!batch || !batch->operations) return VK_SUCCESS;
-    VkResult result=VKD(vkEndCommandBuffer)(batch->command);
-    if (result==VK_SUCCESS) {
-        VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&batch->command};
-        uint64_t lock=render_diagnostic_clock(); pthread_mutex_lock(&vulkan_mutex); render_diagnostic_cost(8,lock);
-        result=VKD(vkQueueSubmit)(vulkan.queue,1,&submit,batch->fence); pthread_mutex_unlock(&vulkan_mutex);
-    }
-    metal_uploads.active=NULL;
-    if (result==VK_SUCCESS) {
-        batch->submitted=1;
-        static unsigned logged;
-        if (render_diagnostics_requested && __atomic_fetch_add(&logged,1,__ATOMIC_RELAXED)<16) LOG("[DIAG-render] Upload batch submitted: operations=%u bytes=%zu",batch->operations,batch->bytes);
-    } else metal_upload_retire(batch);
-    return result;
+    VkResult result=VK_SUCCESS;
+    struct MetalUploadBatch *batch=metal_upload_seal_locked(&result);
+    return batch ? metal_upload_submit_locked(batch) : result;
+}
+static void metal_upload_complete_joined(struct MetalUploadBatch *batch,VkFence fence) {
+    pthread_mutex_lock(&metal_uploads.mutex);
+    /* A changed fence means another upload already reaped and reused this slot. */
+    if (batch->submitted_fence==fence) metal_upload_retire(batch);
+    pthread_mutex_unlock(&metal_uploads.mutex);
 }
 static VkResult metal_upload_begin_locked(void) {
     struct MetalUploadBatch *chosen=NULL;
     for (unsigned i=0;i<COUNT(metal_uploads.batches);++i) {
         struct MetalUploadBatch *batch=&metal_uploads.batches[i];
-        if (batch->submitted) {
-            VkResult status=VKD(vkGetFenceStatus)(vulkan.device,batch->fence);
+        if (batch->submitted_fence) {
+            VkResult status=VKD(vkGetFenceStatus)(vulkan.device,batch->submitted_fence);
             if (status==VK_SUCCESS) metal_upload_retire(batch);
             else if (status!=VK_NOT_READY) return status;
         }
-        if (!batch->submitted && !chosen) chosen=batch;
+        if (!batch->submitted_fence && !chosen) chosen=batch;
     }
     if (!chosen) {
         chosen=&metal_uploads.batches[0];
-        VkResult status=VKD(vkWaitForFences)(vulkan.device,1,&chosen->fence,VK_TRUE,UINT64_MAX);
+        VkResult status=VKD(vkWaitForFences)(vulkan.device,1,&chosen->submitted_fence,VK_TRUE,UINT64_MAX);
         if (status!=VK_SUCCESS) return status;
         metal_upload_retire(chosen);
     }
@@ -201,8 +214,7 @@ static VkResult metal_upload_begin_locked(void) {
 }
 static VkResult metal_upload_record(void (*record)(VkCommandBuffer,void *),void *context,struct MetalStaging *slot,Word destination) {
     uint64_t diagnostic=render_diagnostic_clock();
-    /* The existing upload-fence retirement owns both the staging bytes and the
-     * destination. Reuse the slot's storage: no extra allocation per upload. */
+    /* Upload retirement owns both staging storage and its destination. */
     slot->destination=metal_object_retain(destination);
     pthread_mutex_lock(&metal_uploads.mutex);
     VkResult result=metal_uploads.active ? VK_SUCCESS : metal_upload_begin_locked();
@@ -225,10 +237,10 @@ static size_t metal_memory_reclaim(VkResult *result) {
     *result=metal_upload_flush_locked();
     VkFence fences[COUNT(metal_uploads.batches)];unsigned count=0;
     for(unsigned i=0;i<COUNT(metal_uploads.batches);++i)
-        if(metal_uploads.batches[i].submitted)fences[count++]=metal_uploads.batches[i].fence;
+        if(metal_uploads.batches[i].submitted_fence)fences[count++]=metal_uploads.batches[i].submitted_fence;
     if(*result==VK_SUCCESS && count)*result=VKD(vkWaitForFences)(vulkan.device,count,fences,VK_TRUE,1000000000ULL);
     if(*result==VK_SUCCESS)for(unsigned i=0;i<COUNT(metal_uploads.batches);++i) {
-        struct MetalUploadBatch *batch=&metal_uploads.batches[i];if(!batch->submitted)continue;
+        struct MetalUploadBatch *batch=&metal_uploads.batches[i];if(!batch->submitted_fence)continue;
         for(struct MetalStaging *slot=batch->staging;slot;slot=slot->next)if(!slot->cached)bytes+=slot->buffer.allocation;
         metal_upload_retire(batch);
     }
@@ -245,6 +257,7 @@ static void metal_record_buffer_copy(VkCommandBuffer command,void *context) {
     VKD(vkCmdPipelineBarrier)(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,NULL,1,&barrier,0,NULL);
 }
 static VkResult metal_copy_buffer_upload(struct MetalStaging *slot,struct MetalBuffer *to) {
+    metal_submission_boundary();
     struct MetalBufferCopy copy={&slot->buffer,to}; return metal_upload_record(metal_record_buffer_copy,&copy,slot,(Word)to);
 }
 static Word metal_buffer_new(Word device,const char *selector,size_t length,Word options) {
@@ -283,7 +296,7 @@ static Word metal_buffer_bytes(Word device,const char *selector,const void *byte
 static Word metal_resource_device(struct MetalResource *object) { return object->device; }
 static Word metal_resource_label(struct MetalResource *object) { return object->label; }
 static void metal_resource_set_label(struct MetalResource *object,const char *selector,Word label) { object->label=label ? text_copy(label,"copy") : 0; }
-static Word metal_buffer_contents(struct MetalBuffer *buffer) { return (Word)buffer->mapped; }
+static Word metal_buffer_contents(struct MetalBuffer *buffer) { metal_submission_boundary();return (Word)buffer->mapped; }
 static Word metal_buffer_length(struct MetalBuffer *buffer) { return buffer->length; }
 static Word metal_buffer_property(struct MetalBuffer *buffer,const char *selector) {
     if (!strcmp(selector,"storageMode")) return (buffer->object.options>>4)&15;
@@ -328,8 +341,7 @@ static Word metal_sampler_new(Word device,const char *selector,struct MetalDescr
         .minLod=mip ? descriptor->lod_min : 0,.maxLod=mip ? descriptor->lod_max : 0,
         .compareEnable=compare!=7,.compareOp=(VkCompareOp)compare,.borderColor=borders[border],
         .unnormalizedCoordinates=!normalized,.maxAnisotropy=(float)anisotropy,.anisotropyEnable=anisotropy>1};
-    /* Negative LOD clamps are valid for normalized Vulkan samplers. Keep the
-     * requested range, including magnification, instead of rejecting it. */
+    /* Normalized Vulkan samplers permit negative LOD clamps. */
     if (min>1 || mag>1 || mip>2 || compare>7 || anisotropy<1 || anisotropy>16 || !isfinite(info.minLod) || !isfinite(info.maxLod) || info.maxLod<info.minLod ||
         !metal_sampler_address(metal_property(descriptor,"sAddressMode"),&info.addressModeU) ||
         !metal_sampler_address(metal_property(descriptor,"tAddressMode"),&info.addressModeV) ||

@@ -45,60 +45,41 @@ IOS2Android/
 | [Maclator](https://github.com/linuxkid473/maclator) | A macOS compatibility project. A reference for precomputed ABI and descriptor metadata, and resource lifetime management. |
 | [CARParser](https://github.com/Timac/CARParser) | A parser for Apple CoreUI `.car` resources. A reference for resource formats and field definitions. |
 
-## Notes
+## Building
 
-### Building
+The build environment is Windows with Python 3.11+, a JDK, Android NDK r27d, SDK Build Tools 35 and API 35. Python dependencies are listed in `pyproject.toml`. External JSON configuration supplies native dependencies, shader tools, Android package information and signing credentials. Toolchains and dependencies must be installed separately.
 
-The current build environment uses Python 3.11+, Android NDK r27d for Windows, SDK Build Tools 35 / API 35, and a JDK. Python dependencies are declared in `pyproject.toml`. External JSON configuration specifies native dependencies, shader tools, and signing details. `toolchain.shaders` must provide `glslangValidator.exe` and `spirv-val.exe` to compile and validate the built-in Vulkan 1.0 presentation shaders. The toolchain and dependencies must be installed separately.
-
-Run these commands from the repository root to view usage:
+Inputs must contain supported, unencrypted ARM64 Mach-O binaries. Run from the repository root:
 
 ```bash
-python -B -m porter --help
-python -B -m porter build --help
+python -B -m porter inspect ../local/app.ipa
+python -B -m porter build ../local/app.ipa   --workspace ../local   --config ../local/config.json   --variant dev
 ```
 
-The CLI provides `inspect`, `build`, `check-core`, and `shader`. The `check-core` command compiles only the core runtime, without linking application adapters, and does not produce a runnable APK. Dev APKs enable Android debugging for ADB access to private storage; release APKs disable it.
+Commands include `inspect`, `build`, `check-core` and `shader`; run `python -B -m porter --help` for complete options. `check-core` compiles only the core runtime. Select variants with `--variant dev|release|all`. Dev enables Android debugging; release disables it.
 
-External adapters supply application patches, resource replacements, service configuration, and shader translation rules. Keep IPAs, toolchains, configuration, signing keys, adapters, and build outputs outside the repository.
+The shared layer implements platform behavior. External adapters provide application patches, third-party SDK bridges, resource replacements and specialized shader rules; load one with `--adapter ../local/adapters/app`. Keep IPAs, toolchains, configuration, signing keys, adapters and build outputs outside the repository.
 
-Metal applications without a shader plan fail the build by default. A dev configuration used for startup diagnosis may explicitly set `android.host.allow_incomplete_shaders=true` to retain pending library metadata; using those libraries still reports missing translation. This option is not available for release builds.
+Without specialized shader rules, the builder attempts to extract AIR from bundled `.metallib` files, translate supported entries and validate SPIR-V. Unknown encodings or unsupported instructions stop the build. Dev configurations used for startup diagnosis may explicitly enable `android.host.allow_incomplete_shaders`; untranslated libraries return errors when used. Release builds require completed translation.
 
-The shader plan supplies each module's actual entry point, resource bindings, and reflection. Literal samplers are converted to filter, address, and LOD parameters at build time; the runtime does not depend on an application's raw constants or resource directories. Unknown AIR encodings stop conversion. Other translators can supply sampler descriptions directly.
+Resources are normally read directly from the APK, with real file paths supplied on demand. Optional `textures` settings support build-time PVR3 PVRTC1-to-ETC2 conversion, requiring the corresponding Python extra and application support for the target format.
 
-Online services reuse portable endpoints and configuration from the original application where available. iOS account, payment, push, and third-party platform identifiers cannot be used directly on Android. Without compatible configuration, the runtime reports failure or unavailability. Helpshift can use its web backend when a valid domain is available.
+APKs are written to `out/<application-id>/<CFBundleVersion>/dev|release/` in the external workspace. Build caches reside in `build/`, isolated by version and variant. Adapters may select APK filenames. Each process launch replaces `Android/data/<package>/files/crash.log`, then appends exceptions and crashes. Use symbols from the matching build for diagnosis.
 
-Resources are normally read from the installed APK. A real-path requirement or unavailable shared-memory support is handled per file; temporary mapping files are released when no longer in use. Startup removes resource copies left by older runtime versions. Shaders and driver compilation results are cached in private storage. Updates remove old caches even when the application version stays the same. Unavailable caches are regenerated.
+## Compatibility
 
-Texture conversion is optional. Resource paths are selected in the `textures` build configuration. Currently, it converts PVRTC1 to ETC2 in 2D PVR3 files; the application must be able to load ETC2. Other formats keep their original files. Conversion runs during the build, requires no external adapter, and adds no runtime encoding or decoding. Python dependencies are declared in the `textures` extra in `pyproject.toml`.
+The runtime targets ARM64 Android 9 and later. Platform services and graphics capabilities depend on Android versions, device services and Vulkan drivers. Successful builds still require startup, interaction and rendering validation on target devices.
 
-A loaded adapter may return the effective texture configuration through the optional `texture_options(context)` hook. Returning an empty configuration disables conversion to match the source application's format support.
+- **Binaries and languages:** ARM64 Mach-O, multiple dependency images, Objective-C dispatch, reflection and message forwarding. Encrypted images, chained fixups, runtime loading of new images and complete Swift bridging remain unsupported.
+- **Foundation:** Containers, strings, KVC/KVO, keyed archives, calendars, progress and operation queues. Some native subclasses, legacy archives and concurrent lifetime semantics remain incomplete.
+- **UIKit:** Scenes, NIBs, constraints, traits, navigation, gestures, TextKit and table batch updates. Complete cross-display coordinates, Core Animation, custom presentation and some editing interactions remain incomplete.
+- **Graphics:** Metal-to-Vulkan graphics and compute commands, resource synchronization, submission batching, scene presentation and selected MSAA resolves. AIR translation, partial workgroups and some depth/stencil combinations remain limited.
+- **Media and devices:** Audio decoding, pixel buffers, H.264 writing, photo access and selected device services. Real-time AudioQueue, full audio mixing, background recording and some location capabilities remain unimplemented.
+- **Networking and security:** HTTP tasks and caching, TLS, RSA/EC, revocation policies, shared containers and keychain. Background restoration, authentication and storage semantics remain subject to host platform limitations.
 
-APKs are written to `out/<application-id>/<CFBundleVersion>/dev|release/` in the external workspace, with `application.apk` as the default filename. An adapter can set `filename` in the options returned by `prepare_package`. Build different input versions sequentially when sharing a cache. Use separate workspaces for parallel builds.
+iOS-specific accounts, payments, push notifications and platform identifiers require corresponding host services. Compatibility evolves with the implementation and must be verified for each application version.
 
-Each process launch replaces `Android/data/<package>/files/crash.log`, then appends exceptions and crashes only. Normal release logging stays disabled. Native records explain when a stack cannot be read further. Use the matching symbols beside the APK to locate failures.
-
-### Compatibility
-
-The runtime targets ARM64 Android 9 and later. Window, picker, and permission APIs are selected according to platform capabilities. GPU drivers, WebView, photo providers, and location services still affect feature availability. Validation does not cover every Android version or vendor ROM.
-
-- General Foundation/UIKit object destruction remains incomplete. Automatic weak-reference clearing currently covers only objects whose lifetimes are managed by the runtime.
-- String formatting supports localized numbers; `stringsdict` plural rules and locale-aware object descriptions are not yet implemented.
-- Encrypted binaries, chained fixups, reexports, and resolver exports are unsupported. Dependency collection is limited to resolvable ARM64 images in the original IPA; loading new images at runtime and binding thread-local exports across images remain unimplemented.
-- System Swift libraries are not supplied automatically. Dynamic class relocation, full bridging between Swift objects and host Foundation objects, and Core Data persistence remain unimplemented.
-- Full CoreUI trait selection remains unimplemented. Ambiguous atlases or default rendition aliases remain unavailable, and original catalogs are retained.
-- Scene lifecycle, complex NIBs, Auto Layout, general scrolling, and text editing still have compatibility gaps.
-- Navigation and modal presentation still lack complete native transitions, popover arrows, custom presentation controllers, and complex multi-window behavior.
-- Full CoreAnimation, three-dimensional layer composition, and layer-group ordering remain unimplemented. Attributed-text drawing contexts and some text layout options are unsupported. Pattern colors are not supported for text foregrounds, layer borders, or shadows.
-- Tables still lack constraint-based automatic row heights, NIB cells, editing/reordering, insertion/deletion animations, and complete grouped styling. Offscreen row geometry may use estimated heights.
-- Web pages support basic loading and interaction. Multiple windows, downloads, and some navigation and scripting APIs remain unsupported.
-- Photo support still lacks camera capture, cropping, video, iCloud versions, library change observation, and complete query options. Legacy iOS photo identifiers cannot directly identify Android files.
-- Metal-to-Vulkan supports graphics and compute commands, dynamic viewport/scissor state, color MSAA resolve, and depth/stencil resolve modes supported by the device. Shader requirements and workgroup metadata are recorded at build time and checked against device support. Multiple viewports, partial workgroup dispatch, some resolve filters, and separate depth/stencil targets remain unsupported. MSL/AIR translation covers only the existing paths.
-- Audio format support is limited, and real-time AudioQueue playback is not implemented. Android's public playback information does not fully expose other apps' audio ownership or mixing state, so secondary-audio hints are approximate.
-- Full calendar/location notification triggers, notification actions and attachments, Bonjour browsing/resolution, and gesture failure dependencies and arbitration are not implemented.
-- Background location, region monitoring, heading, and some authorization APIs are not implemented. Geocoding depends on the device's Android service.
-
-### License and attribution
+## License and attribution
 
 This project is licensed under [PolyForm Noncommercial 1.0.0](LICENSE).
 
@@ -106,7 +87,7 @@ This project is licensed under [PolyForm Noncommercial 1.0.0](LICENSE).
 
 Source repository: [ThatSkyOldServer/IOS2Android](https://github.com/ThatSkyOldServer/IOS2Android). Code reused from this project must credit the original authors or link to the source repository.
 
-### Redistribution
+## Redistribution
 
 - You may copy, modify, and redistribute the project for noncommercial purposes, including source code, compiled binaries, and modified versions.
 - Every redistribution must include the `LICENSE` text or its official URL and preserve every line beginning with `Required Notice:` in [NOTICE](NOTICE), including the authors and source repository URL.

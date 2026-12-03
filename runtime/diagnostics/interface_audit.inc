@@ -2,9 +2,9 @@
 #include "interface_audit.h"
 static void run_interface_preflight(void) {
     if (!interface_diagnostics_requested) return;
-    JNIEnv *env=attached_environment("Interface preflight"); jclass type=(*env)->GetObjectClass(env,activity);
+    JNIEnv *env=attached_environment("Interface preflight"); jclass type=host_class_local(env);
     jmethodID directory=(*env)->GetMethodID(env,type,"compatibilityDirectory","()Ljava/lang/String;");
-    jstring folder=(*env)->CallObjectMethod(env,activity,directory); (*env)->DeleteLocalRef(env,type);
+    jstring folder=host_call_object(env,directory); (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env) || !folder) { (*env)->ExceptionClear(env); LOG("Interface audit directory unavailable"); return; }
     const char *path=(*env)->GetStringUTFChars(env,folder,NULL); char output[PATH_MAX];
     if (!path) { (*env)->DeleteLocalRef(env,folder); return; }

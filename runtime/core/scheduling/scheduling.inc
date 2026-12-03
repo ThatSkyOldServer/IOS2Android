@@ -1,6 +1,7 @@
-/* Foundation scheduling uses Android's main Handler and condition-backed
- * native runloops. Guest callbacks remain on their requested thread. */
 struct ScheduledWork;
+static _Thread_local unsigned metal_display_turn;
+static void metal_display_turn_end(void);
+static int display_link_claim_locked(struct ScheduledWork *);
 struct NativeLoop { Word object; unsigned ports; int failed; pthread_cond_t condition; struct ScheduledWork *work; struct NativeLoop *next; };
 struct ScheduledWork {
     struct HostObject object;
@@ -9,7 +10,7 @@ struct ScheduledWork {
     struct NativeLoop *loop;
     double deadline,interval,tolerance;
     unsigned generation;
-    int timer,valid,scheduled,running,done,cancelled,external_source;
+    int timer,valid,scheduled,running,done,cancelled,external_source,display_source;
     void (*function)(void *),(*cleanup)(void *);
     void *context;
     unsigned replay;
@@ -46,8 +47,7 @@ static struct NativeLoop *native_loop(Word object) {
     pthread_mutex_unlock(&scheduling_mutex); return loop;
 }
 static void loop_notify_locked(struct NativeLoop *loop) { if(loop)pthread_cond_signal(&loop->condition); }
-/* Keep only runnable/timed work in its owner's queue. Tokens may still be held
- * by Java or guest objects after invalidation, so unlinking does not free them. */
+/* Unlinked tokens remain alive while Java or guest objects may reference them. */
 static void work_update_locked(struct ScheduledWork *work) {
     struct NativeLoop *desired=work->valid && work->scheduled && !work->running && work->loop && !work->loop->failed ? work->loop : NULL;
     struct NativeLoop *previous=work->queued_loop;
@@ -93,9 +93,9 @@ static void schedule_main_work(struct ScheduledWork *work) {
     pthread_mutex_unlock(&scheduling_mutex);
     if (!valid) return;
     JNIEnv *env=attached_environment("Main delayed work");
-    jclass type=(*env)->GetObjectClass(env,activity);
-    jmethodID schedule=(*env)->GetMethodID(env,type,"scheduleGuestWork","(JIJ)V");
-    (*env)->CallVoidMethod(env,activity,schedule,(jlong)(Word)work,(jint)generation,(jlong)ceil(fmin(delay,1e12)*1000));
+    jclass type=host_class_local(env);
+    jmethodID schedule=(*env)->GetStaticMethodID(env,type,"scheduleGuestWork","(JIJ)V");
+    (*env)->CallStaticVoidMethod(env,type,schedule,(jlong)(Word)work,(jint)generation,(jlong)ceil(fmin(delay,1e12)*1000));
     (*env)->DeleteLocalRef(env,type);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); stop("Android scheduling failed","scheduleGuestWork"); }
 }
@@ -143,22 +143,25 @@ static int runtime_block(Word object) {
 static Word block_copy_message(Word object) { return (Word)_Block_copy((void *)object); }
 static Word block_invoke_message(Word object) { ((void (*)(Word))read_word(object+16))(object); return 0; }
 static void work_invoke(struct ScheduledWork *work) {
+    struct StartupStallScope stall=startup_stall_begin(work->display_source ? "guest display callback" : "guest runloop callback",(Word)work);
     uint64_t diagnostic_start=render_diagnostic_clock();
-    uint64_t diagnostic_work[14],diagnostic_calls[14];
+    uint64_t diagnostic_work[RENDER_CPU_COUNT],diagnostic_messages=0,diagnostic_submits=0;
     struct timespec diagnostic_cpu={0};
     if (diagnostic_start) clock_gettime(CLOCK_THREAD_CPUTIME_ID,&diagnostic_cpu);
-    if (diagnostic_start) { memcpy(diagnostic_work,render_cpu_work,sizeof(diagnostic_work)); memcpy(diagnostic_calls,render_cpu_calls,sizeof(diagnostic_calls)); }
-    /* A runloop turn gets its own selective Metal pool, even when the guest
-     * has a long-lived outer thread pool. Tokens/entry arrays are reused. */
+    if (diagnostic_start) { memcpy(diagnostic_work,render_cpu_work,sizeof(diagnostic_work)); diagnostic_messages=render_cpu_calls[3];diagnostic_submits=render_cpu_calls[4]; }
+    /* Each runloop turn drains its own Metal pool. */
     Word host_pool=pool_push();
     if(work->function)work->function(work->context);
     else if (work->block) ((void (*)(Word,Word))read_word(work->block+16))(work->block,(Word)work);
     else {
         Method method=find_implementation(work->target,work->selector);
         if (!method) stop("Unimplemented scheduled selector",work->selector);
+        if (work->display_source) ++metal_display_turn;
         method(work->target,work->selector,work->timer ? (Word)work : work->argument,0,0,0);
+        if (work->display_source) { --metal_display_turn; metal_display_turn_end(); }
     }
     pool_pop(host_pool);
+    startup_stall_end(stall);
     if (diagnostic_start) {
         uint64_t elapsed=render_diagnostic_clock()-diagnostic_start;
         struct timespec diagnostic_cpu_end; clock_gettime(CLOCK_THREAD_CPUTIME_ID,&diagnostic_cpu_end);
@@ -166,18 +169,25 @@ static void work_invoke(struct ScheduledWork *work) {
         static unsigned logged;
         unsigned sample=elapsed>=10000000ULL ? __atomic_fetch_add(&logged,1,__ATOMIC_RELAXED) : UINT_MAX;
         if (sample<24 || (sample!=UINT_MAX && sample%60==0))
-            LOG("[DIAG-render] Runloop callback: tid=%d selector=%s elapsed=%.3fms mutex=%.3fms cond=%.3fms commandWait=%.3fms lookup=%.3fms messages=%llu submit=%.3fms present=%.3fms acquire=%.3fms transfer=%.3fms queueLock=%.3fms uploadPrepare=%.3fms passSetup=%.3fms bufferAllocate=%.3fms commandBegin=%.3fms commandCommit=%.3fms threadCPU=%.3fms",gettid(),work->selector ? work->selector : "block",elapsed*1e-6,
+            LOG("[DIAG-render] Runloop callback: tid=%d selector=%s elapsed=%.3fms mutex=%.3fms cond=%.3fms commandWait=%.3fms lookup=%.3fms messages=%llu submit=%.3fms present=%.3fms acquire=%.3fms transfer=%.3fms queueLock=%.3fms uploadPrepare=%.3fms passSetup=%.3fms bufferAllocate=%.3fms commandBegin=%.3fms commandCommit=%.3fms threadCPU=%.3fms commitSetup=%.3fms commitUpload=%.3fms commitEnd=%.3fms commitPrologue=%.3fms commitFence=%.3fms guestDriverSubmits=%llu",gettid(),work->selector ? work->selector : "block",elapsed*1e-6,
                 (render_cpu_work[0]-diagnostic_work[0])*1e-6,(render_cpu_work[1]-diagnostic_work[1])*1e-6,
                 (render_cpu_work[2]-diagnostic_work[2])*1e-6,(render_cpu_work[3]-diagnostic_work[3])*1e-6,
-                (unsigned long long)(render_cpu_calls[3]-diagnostic_calls[3]),
+                (unsigned long long)(render_cpu_calls[3]-diagnostic_messages),
                 (render_cpu_work[4]-diagnostic_work[4])*1e-6,(render_cpu_work[5]-diagnostic_work[5])*1e-6,
                 (render_cpu_work[6]-diagnostic_work[6])*1e-6,(render_cpu_work[7]-diagnostic_work[7])*1e-6,
                 (render_cpu_work[8]-diagnostic_work[8])*1e-6,(render_cpu_work[9]-diagnostic_work[9])*1e-6,(render_cpu_work[10]-diagnostic_work[10])*1e-6,
                 (render_cpu_work[11]-diagnostic_work[11])*1e-6,(render_cpu_work[12]-diagnostic_work[12])*1e-6,
-                (render_cpu_work[13]-diagnostic_work[13])*1e-6,diagnostic_cpu_ms);
+                (render_cpu_work[13]-diagnostic_work[13])*1e-6,diagnostic_cpu_ms,
+                (render_cpu_work[RENDER_CPU_COMMIT_SETUP]-diagnostic_work[RENDER_CPU_COMMIT_SETUP])*1e-6,
+                (render_cpu_work[RENDER_CPU_COMMIT_UPLOAD]-diagnostic_work[RENDER_CPU_COMMIT_UPLOAD])*1e-6,
+                (render_cpu_work[RENDER_CPU_COMMIT_END]-diagnostic_work[RENDER_CPU_COMMIT_END])*1e-6,
+                (render_cpu_work[RENDER_CPU_COMMIT_PROLOGUE]-diagnostic_work[RENDER_CPU_COMMIT_PROLOGUE])*1e-6,
+                (render_cpu_work[RENDER_CPU_COMMIT_FENCE]-diagnostic_work[RENDER_CPU_COMMIT_FENCE])*1e-6,
+                (unsigned long long)(render_cpu_calls[4]-diagnostic_submits));
     }
 }
 static void work_complete(struct ScheduledWork *work,int failed) {
+    if (failed && work->display_source) { metal_display_turn=0;metal_display_turn_end(); }
     pthread_mutex_lock(&scheduling_mutex);
     work->running=0; work->done=1;
     if (work->external_source) {
@@ -203,11 +213,17 @@ static void work_complete(struct ScheduledWork *work,int failed) {
     pthread_mutex_unlock(&scheduling_mutex);
     schedule_main_work(work);
 }
+static int work_begin_locked(struct ScheduledWork *work) {
+    if (work->display_source && !display_link_claim_locked(work)) {
+        work->scheduled=0;work->done=1;work_update_locked(work);return 0;
+    }
+    work->running=1;work_update_locked(work);return 1;
+}
 static int work_claim(struct ScheduledWork *work,unsigned generation) {
     pthread_mutex_lock(&scheduling_mutex);
-    int valid=work->valid && work->scheduled && !work->running && work->generation==generation && !work->loop->failed;
+    int valid=work->valid && work->scheduled && !work->running && work->generation==generation && work->loop && !work->loop->failed;
     if(work->main_queued && work->main_generation==generation)work->main_queued=0;
-    if (valid) { work->running=1;work_update_locked(work); }
+    if (valid) valid=work_begin_locked(work);
     pthread_mutex_unlock(&scheduling_mutex); return valid;
 }
 JNIEXPORT jstring JNICALL HOST_JNI(HostActivity_runGuestWork)(JNIEnv *env,jobject instance,jlong token,jint generation) {
@@ -238,7 +254,8 @@ static Word loop_run_mode(Word object,const char *selector,Word mode,Word date) 
         if (loop->failed) { pthread_mutex_unlock(&scheduling_mutex); stop("Runloop callback failed",selector); }
         if (!has_source || now>=until) { pthread_mutex_unlock(&scheduling_mutex); return has_source; }
         if (candidate && candidate->deadline<=now) {
-            candidate->running=1;work_update_locked(candidate);pthread_mutex_unlock(&scheduling_mutex);
+            int claimed=work_begin_locked(candidate);pthread_mutex_unlock(&scheduling_mutex);
+            if (!claimed) continue;
             work_invoke(candidate); work_complete(candidate,0); return 1;
         }
         double deadline=candidate ? fmin(until,candidate->deadline) : until;
@@ -347,10 +364,7 @@ static void native_thread_start(Word object,const char *selector) {
     thread->started=1; pthread_mutex_unlock(&scheduling_mutex);
     pthread_attr_t attributes; pthread_attr_init(&attributes);
     pthread_attr_setdetachstate(&attributes,PTHREAD_CREATE_DETACHED);
-    /* Android ART/JNI and liblog share this native stack with guest frames.
-     * On Android 16 the original 1 MiB programThreadEntry stack overflows in
-     * liblog even after the Vulkan compiler has been moved off-thread. Keep
-     * NSThread's requested value while reserving room for the host frames. */
+    /* Reserve stack space for Android/JNI frames as well as guest frames. */
     size_t host_stack=thread->stack<4U*1024U*1024U ? 4U*1024U*1024U : thread->stack;
     int result=pthread_attr_setstacksize(&attributes,host_stack);
     if (!result) result=pthread_attr_setguardsize(&attributes,64U*1024U);
@@ -519,7 +533,8 @@ static Method scheduling_method(Word object,const char *selector,const char *rec
         if (!strcmp(selector,"invoke")) return (Method)block_invoke_message;
     }
     if (!receiver) return NULL;
-    if (!strcmp(receiver,"_OBJC_CLASS_$_NSThread")) {
+    const char *thread_base=external_base(class_receiver ? object : read_word(object));
+    if (thread_base && !strcmp(thread_base,"_OBJC_CLASS_$_NSThread")) {
         if (class_receiver) {
             if (!strcmp(selector,"mainThread")) return (Method)get_main_thread;
             if (!strcmp(selector,"currentThread")) return (Method)native_current_thread;
